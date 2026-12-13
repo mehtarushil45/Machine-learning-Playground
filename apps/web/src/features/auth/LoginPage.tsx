@@ -1,6 +1,40 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { User, Lock, Eye, EyeOff, Loader2, AlertCircle, CheckCircle2, Shield, FileText, X } from 'lucide-react';
-import { useAuthContext } from '../../providers/AuthContext';
+import { useAuthContext, resolveApiBase } from '../../providers/AuthContext';
+
+function loadGoogleIdentitySdk(timeoutMs = 5000): Promise<boolean> {
+  if (typeof window === 'undefined') return Promise.resolve(false);
+  if ((window as any).google?.accounts?.oauth2) return Promise.resolve(true);
+  if (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '')) {
+    return Promise.resolve(false);
+  }
+
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src*="accounts.google.com/gsi/client"]'
+    );
+
+    if (!existing) {
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onerror = () => resolve(false);
+      document.head.appendChild(script);
+    }
+
+    const timer = window.setInterval(() => {
+      if ((window as any).google?.accounts?.oauth2) {
+        window.clearInterval(timer);
+        resolve(true);
+      } else if (Date.now() - start >= timeoutMs) {
+        window.clearInterval(timer);
+        resolve(false);
+      }
+    }, 100);
+  });
+}
 
 export interface LoginPageProps {
   onSuccess?: () => void;
@@ -299,7 +333,7 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
           else if (onNavigate) onNavigate('workspace');
         } else {
           // Register Flow
-          const regRes = await fetch('/api/v1/auth/register', {
+          const regRes = await fetch(`${resolveApiBase()}/auth/register`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -345,8 +379,8 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
 
   useEffect(() => {
     if (!googleClientId) {
-      fetch('/api/v1/auth/providers')
-        .then((r) => r.json())
+      fetch(`${resolveApiBase()}/auth/providers`)
+        .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
           if (data?.google_client_id) {
             setGoogleClientId(data.google_client_id);
@@ -357,60 +391,88 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
   }, [googleClientId]);
 
   // OAuth Sign-In Handler (requires configured Google Client ID & GIS SDK)
-  const handleOpenGoogleOAuth = () => {
-    const activeClientId =
-      googleClientId ||
-      (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GOOGLE_CLIENT_ID);
+  const handleOpenGoogleOAuth = async () => {
+    setErrorMessage(null);
+    setIsSubmitting(true);
+    try {
+      let activeClientId: string | null =
+        googleClientId ||
+        (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GOOGLE_CLIENT_ID) ||
+        null;
 
-    // Option 2: If Google Identity Services SDK is loaded in browser and Client ID is configured, open official Google popup
-    if (typeof window !== 'undefined' && (window as any).google?.accounts?.oauth2 && activeClientId) {
-      try {
-        const client = (window as any).google.accounts.oauth2.initTokenClient({
-          client_id: activeClientId,
-          scope: 'openid email profile',
-          callback: async (tokenResponse: any) => {
-            if (tokenResponse?.error) {
-              setErrorMessage(tokenResponse.error_description || tokenResponse.error || 'Google sign-in was cancelled.');
-              return;
+      if (!activeClientId) {
+        try {
+          const res = await fetch(`${resolveApiBase()}/auth/providers`);
+          if (res.ok) {
+            const data = await res.json().catch(() => null);
+            if (data?.google_client_id) {
+              activeClientId = data.google_client_id;
+              setGoogleClientId(data.google_client_id);
             }
-            if (tokenResponse?.access_token) {
-              setIsSubmitting(true);
-              setErrorMessage(null);
-              try {
-                const userInfo = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-                  headers: { Authorization: `Bearer ${tokenResponse.access_token}` },
-                }).then((r) => r.json());
+          }
+        } catch {
+          // Ignore network failure and report clear configuration guidance below
+        }
+      }
 
-                if (!userInfo?.email) {
-                  throw new Error('Google did not return a verified email address.');
-                }
-
-                await loginWithOAuth('google', {
-                  email: userInfo.email,
-                  full_name: userInfo.name,
-                  id_token: tokenResponse.access_token,
-                });
-                hasJustAuthenticated.current = true;
-                if (onSuccess) onSuccess();
-                else if (onNavigate) onNavigate('workspace');
-              } catch (err: any) {
-                setErrorMessage(err.message || 'Google authentication failed.');
-              } finally {
-                setIsSubmitting(false);
-              }
-            }
-          },
-        });
-        client.requestAccessToken({ prompt: 'select_account' });
-        return;
-      } catch (err) {
-        console.warn('Google Identity Services popup failed:', err);
-        setErrorMessage('Google sign-in popup could not be opened. Please try again or use email & password.');
+      if (!activeClientId) {
+        setErrorMessage(
+          'Google Sign-In is not configured (missing Google Client ID in VITE_GOOGLE_CLIENT_ID or backend /auth/providers). Please sign in with your email and password.'
+        );
         return;
       }
-    }
 
-    setErrorMessage('Google Sign-In is not configured or the Google Identity SDK failed to load. Please sign in with your email and password.');
+      const sdkReady = await loadGoogleIdentitySdk();
+      if (!sdkReady || !(window as any).google?.accounts?.oauth2) {
+        setErrorMessage(
+          'Google Identity SDK failed to load in your browser (blocked by network or content blocker). Please sign in with your email and password.'
+        );
+        return;
+      }
+
+      const client = (window as any).google.accounts.oauth2.initTokenClient({
+        client_id: activeClientId,
+        scope: 'openid email profile',
+        callback: async (tokenResponse: any) => {
+          if (tokenResponse?.error) {
+            setErrorMessage(tokenResponse.error_description || tokenResponse.error || 'Google sign-in was cancelled.');
+            return;
+          }
+          if (tokenResponse?.access_token) {
+            setIsSubmitting(true);
+            setErrorMessage(null);
+            try {
+              const userInfo = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+                headers: { Authorization: `Bearer ${tokenResponse.access_token}` },
+              }).then((r) => r.json());
+
+              if (!userInfo?.email) {
+                throw new Error('Google did not return a verified email address.');
+              }
+
+              await loginWithOAuth('google', {
+                email: userInfo.email,
+                full_name: userInfo.name,
+                id_token: tokenResponse.access_token,
+              });
+              hasJustAuthenticated.current = true;
+              if (onSuccess) onSuccess();
+              else if (onNavigate) onNavigate('workspace');
+            } catch (err: any) {
+              setErrorMessage(err.message || 'Google authentication failed.');
+            } finally {
+              setIsSubmitting(false);
+            }
+          }
+        },
+      });
+      client.requestAccessToken({ prompt: 'select_account' });
+    } catch (err) {
+      console.warn('Google Identity Services popup failed:', err);
+      setErrorMessage('Google sign-in popup could not be opened. Please try again or use email & password.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (

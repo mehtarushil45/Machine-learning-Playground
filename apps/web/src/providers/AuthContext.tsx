@@ -85,7 +85,7 @@ export const AuthContext = createContext<AuthContextValue | null>(null)
 // API helpers (cookie-aware with in-memory token)
 // ---------------------------------------------------------------------------
 
-const resolveApiBase = (): string => {
+export const resolveApiBase = (): string => {
   const envUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim()
   if (envUrl) {
     // Prevent IPv6 WSL / Docker relay connection hangs on Windows by stripping localhost:8000

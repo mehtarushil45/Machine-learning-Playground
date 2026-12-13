@@ -856,7 +856,7 @@ async def logout_all_sessions(
 )
 async def get_configured_providers() -> OAuthProvidersResponse:
     """Report which OAuth providers are configured on the server (Part F4)."""
-    google_configured = bool(settings.google_client_id and settings.google_client_secret.get_secret_value())
+    google_configured = bool(settings.google_client_id)
     microsoft_configured = bool(settings.microsoft_client_id and settings.microsoft_client_secret.get_secret_value())
     return OAuthProvidersResponse(
         google=google_configured,

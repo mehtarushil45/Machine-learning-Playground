@@ -30,8 +30,10 @@ from app.core.security import (
 )
 from app.dependencies import get_current_active_user
 from app.main import app
+from app.models.local_deployment import LocalDeployment
 from app.models.user import UserRole
 from app.rbac.permission_engine import evaluate_owner_permission, evaluate_permission
+from app.rbac.workspace_context import WorkspaceContext
 from app.services.local_deployment_service import _assert_owner
 
 
@@ -51,6 +53,20 @@ def _make_user(
         is_active=True,
         is_verified=True,
         is_suspended=is_suspended,
+    )
+
+
+def _make_deployment(
+    *,
+    name: str = "Model",
+    owner_id: str | None = None,
+) -> LocalDeployment:
+    """Create a LocalDeployment instance for ownership assertions without DB I/O."""
+    return LocalDeployment(
+        job_id=f"job-{uuid.uuid4().hex[:8]}",
+        model_id=f"model-{uuid.uuid4().hex[:8]}",
+        name=name,
+        owner_id=owner_id,
     )
 
 
@@ -122,9 +138,11 @@ def test_rbac_least_privilege_and_local_owner_fail_closed():
 
     # Suspended user denied even if platform_owner or resource owner
     uid = str(uuid.uuid4())
+    org_id = str(uuid.uuid4())
     ws_id = str(uuid.uuid4())
-    suspended_ctx = types.SimpleNamespace(
+    suspended_ctx = WorkspaceContext(
         user_id=uid,
+        organisation_id=org_id,
         workspace_id=ws_id,
         user_role="WORKSPACE_ADMIN",
         is_platform_owner=True,
@@ -135,8 +153,9 @@ def test_rbac_least_privilege_and_local_owner_fail_closed():
     assert evaluate_owner_permission(suspended_ctx, "datasets:delete", uid) is False
 
     # Org admin is still bounded by ORG_ADMIN permission set in evaluate_owner_permission
-    org_admin_ctx = types.SimpleNamespace(
+    org_admin_ctx = WorkspaceContext(
         user_id=uid,
+        organisation_id=org_id,
         workspace_id=ws_id,
         user_role="ORG_ADMIN",
         is_platform_owner=False,
@@ -155,22 +174,25 @@ def test_rbac_least_privilege_and_local_owner_fail_closed():
     assert is_tenant_record_visible({"created_by": "system"}, user_b) is False
 
     # Local deployment _assert_owner: no Lab Slot or guest-student bypass
-    dep_lab = types.SimpleNamespace(name="Lab Slot: Exam 1", owner_id=str(user_a.id))
+    dep_lab = _make_deployment(name="Lab Slot: Exam 1", owner_id=str(user_a.id))
     with pytest.raises(HTTPException) as exc:
         _assert_owner(dep_lab, str(user_b.id))
     assert exc.value.status_code == 403
 
-    dep_guest = types.SimpleNamespace(name="Model", owner_id="guest-student")
+    dep_guest = _make_deployment(name="Model", owner_id="guest-student")
     with pytest.raises(HTTPException):
         _assert_owner(dep_guest, "guest-student")
 
-    dep_none = types.SimpleNamespace(name="Model", owner_id=None)
+    dep_none = _make_deployment(name="Model", owner_id=None)
     with pytest.raises(HTTPException):
         _assert_owner(dep_none, str(user_a.id))
 
 
 @pytest.mark.asyncio
-async def test_auth_query_token_oauth_direct_and_notifications_security():
+async def test_auth_query_token_oauth_direct_and_notifications_security(monkeypatch):
+    from pydantic import SecretStr
+    from app.config import settings
+
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         # Query-string ?token= must never authenticate
         resp_ws = await client.get("/api/v1/auth/me?token=forged.jwt.token")
@@ -178,16 +200,30 @@ async def test_auth_query_token_oauth_direct_and_notifications_security():
         resp_ws2 = await client.get("/api/v1/workspaces/?token=forged.jwt.token")
         assert resp_ws2.status_code == 401
 
-        # OAuth direct login without verified id_token must fail closed (501 if unconfigured, 401 if invalid)
+        # /auth/providers exposes google_client_id for GIS when google_client_id is configured
+        monkeypatch.setattr(settings, "google_client_id", "test-gis-client.apps.googleusercontent.com")
+        monkeypatch.setattr(settings, "google_client_secret", SecretStr(""))
+        resp_prov = await client.get("/api/v1/auth/providers")
+        assert resp_prov.status_code == 200
+        assert resp_prov.json()["google"] is True
+        assert resp_prov.json()["google_client_id"] == "test-gis-client.apps.googleusercontent.com"
+
+        # Direct OAuth endpoint rejects missing provider token even with google_client_id configured
+        resp_oauth_direct = await client.post(
+            "/api/v1/auth/oauth/google",
+            json={"provider": "google", "email": "victim@example.com"},
+        )
+        assert resp_oauth_direct.status_code == 401
+
+        # OAuth callback login without state/code fails closed (400 or 501)
         resp_oauth = await client.post(
-            "/api/v1/auth/oauth/callback",
+            "/api/v1/auth/oauth/google/callback",
             json={
-                "provider": "google",
                 "code": "oauth_direct",
-                "email": "victim@example.com",
+                "state": "invalid-state",
             },
         )
-        assert resp_oauth.status_code in (401, 501)
+        assert resp_oauth.status_code in (400, 501)
 
         # Unauthenticated notification trigger blocked
         resp_notif = await client.post("/api/v1/notifications/send-demo", json={"title": "hi", "message": "x"})

@@ -184,15 +184,72 @@ describe('LoginPage Component', () => {
     });
   });
 
-  it('blocks fake OAuth chooser fallback and shows error when Google SDK is unavailable', async () => {
-    renderWithAuth(<LoginPage />);
+  it('blocks fake OAuth chooser fallback and shows specific error when Google Client ID is missing', async () => {
+    vi.stubEnv('VITE_GOOGLE_CLIENT_ID', '');
+    const originalFetch = global.fetch;
+    global.fetch = vi.fn().mockResolvedValue({ ok: false, json: async () => ({}) } as Response);
+    try {
+      renderWithAuth(<LoginPage />);
 
-    const googleBtn = screen.getByRole('button', { name: /google/i });
-    fireEvent.click(googleBtn);
+      const googleBtn = screen.getByRole('button', { name: /google/i });
+      fireEvent.click(googleBtn);
 
-    expect(screen.queryByRole('dialog', { name: /sign in with google/i })).not.toBeInTheDocument();
-    expect(screen.getByText(/google sign-in is not configured/i)).toBeInTheDocument();
-    expect(mockLoginWithOAuth).not.toHaveBeenCalled();
+      expect(screen.queryByRole('dialog', { name: /sign in with google/i })).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(screen.getByText(/google sign-in is not configured/i)).toBeInTheDocument();
+      });
+      expect(mockLoginWithOAuth).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('shows specific SDK error when Client ID exists but Google Identity SDK fails to load', async () => {
+    vi.stubEnv('VITE_GOOGLE_CLIENT_ID', 'configured-client-123.apps.googleusercontent.com');
+    const originalGoogle = (window as any).google;
+    delete (window as any).google;
+    try {
+      renderWithAuth(<LoginPage />);
+      fireEvent.click(screen.getByRole('button', { name: /google/i }));
+      await waitFor(() => {
+        expect(screen.getByText(/google identity sdk failed to load/i)).toBeInTheDocument();
+      });
+      expect(mockLoginWithOAuth).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      (window as any).google = originalGoogle;
+    }
+  });
+
+  it('uses backend /auth/providers google_client_id to launch GIS popup when SDK is loaded', async () => {
+    vi.stubEnv('VITE_GOOGLE_CLIENT_ID', '');
+    const requestAccessToken = vi.fn();
+    const initTokenClient = vi.fn().mockReturnValue({ requestAccessToken });
+    const originalGoogle = (window as any).google;
+    const originalFetch = global.fetch;
+    (window as any).google = { accounts: { oauth2: { initTokenClient } } };
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ google: true, google_client_id: 'backend-client-123.apps.googleusercontent.com' }),
+    } as Response);
+
+    try {
+      renderWithAuth(<LoginPage />);
+      const googleBtn = screen.getByRole('button', { name: /google/i });
+      fireEvent.click(googleBtn);
+
+      await waitFor(() => {
+        expect(initTokenClient).toHaveBeenCalledWith(
+          expect.objectContaining({ client_id: 'backend-client-123.apps.googleusercontent.com' })
+        );
+        expect(requestAccessToken).toHaveBeenCalledWith({ prompt: 'select_account' });
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      (window as any).google = originalGoogle;
+      global.fetch = originalFetch;
+    }
   });
 
   it('displays error message banner when login fails', async () => {
