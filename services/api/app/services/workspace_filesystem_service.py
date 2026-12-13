@@ -14,15 +14,17 @@ Provides server-side workspace persistence and file lifecycle operations:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
-import re
 import shutil
-import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException, status
+
+from app.core.security import resolve_safe_path as _core_resolve_safe_path
+from app.core.security import validate_safe_id
 
 logger = logging.getLogger("apex_ml.workspace_filesystem")
 
@@ -45,67 +47,103 @@ ALLOWED_EXTENSIONS = {
 }
 
 RESERVED_DIRECTORIES = {"data", "outputs"}
+_MAX_WORKSPACE_FILE_BYTES = 5 * 1024 * 1024  # 5 MB per source/artifact text file
+_OWNER_META_FILE = ".owner.json"
 
 
 def sanitize_project_id(project_id: Optional[str]) -> str:
-    """Sanitize project identifier to prevent path traversal or invalid directory names."""
-    if not project_id:
+    """Validate project identifier to prevent path traversal or invalid directory names."""
+    if not project_id or not project_id.strip():
         return "default_project"
-    cleaned = re.sub(r"[^a-zA-Z0-9_\-]", "", project_id.strip())
-    return cleaned if cleaned else "default_project"
+    return validate_safe_id(project_id, label="project_id")
 
 
 def get_project_workspace_root(project_id: Optional[str]) -> Path:
-    """Return the absolute path to the project's workspace directory."""
+    """Return the canonical path to the project's workspace directory."""
     safe_id = sanitize_project_id(project_id)
-    root = (Path(WORKSPACES_ROOT) / safe_id).resolve()
-    
+    root = _core_resolve_safe_path(WORKSPACES_ROOT, safe_id, create_base=True)
+
     # Ensure standard workspace folders exist
     os.makedirs(root, exist_ok=True)
     os.makedirs(root / "data", exist_ok=True)
     os.makedirs(root / "outputs", exist_ok=True)
-    
+
     return root
 
 
+def claim_or_verify_workspace_owner(
+    project_id: str,
+    user_id: str,
+    organisation_id: str,
+    *,
+    is_admin: bool = False,
+) -> None:
+    """Bind workspace ownership on first access and enforce tenant/owner checks thereafter."""
+    root = get_project_workspace_root(project_id)
+    meta_path = root / _OWNER_META_FILE
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+        owner_id = meta.get("owner_id")
+        org_id = meta.get("organisation_id")
+        if owner_id and owner_id != user_id:
+            if not (is_admin and org_id == organisation_id):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: workspace belongs to another user.",
+                )
+        return
+
+    meta = {"owner_id": user_id, "organisation_id": organisation_id}
+    tmp_path = root / f"{_OWNER_META_FILE}.tmp"
+    tmp_path.write_text(json.dumps(meta), encoding="utf-8")
+    os.replace(tmp_path, meta_path)
+
+
 def resolve_safe_path(root: Path, rel_path: str) -> Path:
-    """Resolve a relative path within the workspace root, preventing path traversal."""
+    """Resolve a relative path within the workspace root, preventing traversal and dotfile access."""
     if not rel_path or not rel_path.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Filename cannot be empty.",
         )
-    
-    # Disallow null bytes or backslash shenanigans
-    if "\0" in rel_path:
+
+    target = _core_resolve_safe_path(root, rel_path.strip())
+    if target == root.resolve():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid filename: null byte detected.",
+            detail="Filename must target a file or subdirectory inside the workspace.",
         )
-    
-    # Normalize separators
-    normalized = rel_path.replace("\\", "/").strip().lstrip("/")
-    
-    # Check for relative traversal components
-    parts = normalized.split("/")
-    if ".." in parts:
+
+    rel_parts = target.relative_to(root.resolve()).parts
+    if any(part.startswith(".") for part in rel_parts):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Path traversal detected: '..' is forbidden.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access to hidden metadata files is forbidden.",
         )
-    
-    target = (root / normalized).resolve()
-    
-    try:
-        # Verify target is contained strictly within root
-        target.relative_to(root.resolve())
-    except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Access denied: path escapes workspace boundaries.",
-        )
-    
+
     return target
+
+
+def _validate_allowed_extension(rel_path: str) -> None:
+    """Enforce ALLOWED_EXTENSIONS whitelist for writable workspace files."""
+    ext = Path(rel_path).suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"File extension '{ext or '(none)'}' is not permitted in workspace.",
+        )
+
+
+def _validate_content_size(content: str) -> None:
+    """Enforce maximum text file payload size in workspace."""
+    if len(content.encode("utf-8")) > _MAX_WORKSPACE_FILE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File exceeds maximum allowed workspace size ({_MAX_WORKSPACE_FILE_BYTES // (1024 * 1024)} MB).",
+        )
 
 
 def sync_dataset_to_workspace(project_id: str, dataset_id: Optional[str] = None) -> bool:
@@ -124,9 +162,9 @@ def sync_dataset_to_workspace(project_id: str, dataset_id: Optional[str] = None)
 
 
     if src_csv and os.path.isfile(src_csv):
-        base_name = os.path.basename(src_csv)
-        dest = data_dir / base_name
-        dest_canonical = data_dir / "dataset.csv"
+        base_name = Path(src_csv).name
+        dest = _core_resolve_safe_path(data_dir, base_name)
+        dest_canonical = _core_resolve_safe_path(data_dir, "dataset.csv")
         try:
             shutil.copy2(src_csv, dest)
             if dest != dest_canonical:
@@ -237,6 +275,9 @@ def write_workspace_file(project_id: str, filename: str, content: str) -> Dict[s
             detail="The 'data/' directory is read-only. Uploaded datasets cannot be modified directly.",
         )
 
+    _validate_allowed_extension(rel)
+    _validate_content_size(content)
+
     # Ensure parent folder exists if writing to subfolder
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -284,6 +325,8 @@ def create_workspace_file(
         target.mkdir(parents=True, exist_ok=True)
         return {"filename": rel, "is_dir": True, "status": "created"}
     else:
+        _validate_allowed_extension(rel)
+        _validate_content_size(content)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         stat = target.stat()
@@ -332,6 +375,9 @@ def rename_workspace_file(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Target file '{new_filename}' already exists.",
         )
+
+    if old_target.is_file():
+        _validate_allowed_extension(new_rel)
 
     new_target.parent.mkdir(parents=True, exist_ok=True)
     old_target.rename(new_target)

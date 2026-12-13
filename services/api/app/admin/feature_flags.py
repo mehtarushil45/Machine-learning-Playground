@@ -10,13 +10,15 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from app.admin._storage import FEATURE_FLAGS_DIR, atomic_write, ensure_dir, get_lock
+from app.core.security import resolve_safe_path, validate_safe_id
 from app.schemas.admin import FeatureFlagCreate, FeatureFlagResponse, FeatureFlagUpdate
 
 _VALID_GROUPS = {"Experimental", "Beta", "Enterprise", "Internal"}
 
 
 def _get_path(name: str) -> str:
-    return os.path.join(FEATURE_FLAGS_DIR, f"{name}.json")
+    safe_name = validate_safe_id(name, "feature flag name", raise_http=False)
+    return str(resolve_safe_path(FEATURE_FLAGS_DIR, f"{safe_name}.json", raise_http=False))
 
 
 def set_feature_flag(data: FeatureFlagCreate) -> FeatureFlagResponse:

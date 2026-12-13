@@ -39,6 +39,7 @@ import os
 from typing import Iterable
 
 from app.config import settings
+from app.core.security import validate_safe_id
 from app.ingestion.storage_backend import StorageError, StorageLocation
 
 logger = logging.getLogger("apex_ingestion.minio_backend")
@@ -199,33 +200,34 @@ class MinIOStorageBackend:
             client.head_object(Bucket=self._bucket, Key=object_key)
             return True
         except Exception:
-            if organisation_id:
-                # Fallback check for unscoped legacy key
+            if not organisation_id:
                 try:
                     client = self._make_client()
-                    client.head_object(
+                    resp = client.list_objects_v2(Bucket=self._bucket, Prefix=dataset_id, MaxKeys=1)
+                    if resp.get("Contents"):
+                        return True
+                except Exception:
+                    pass
+            else:
+                try:
+                    client = self._make_client()
+                    resp = client.list_objects_v2(
                         Bucket=self._bucket,
-                        Key=self._build_key(dataset_id, filename, None),
+                        Prefix=f"{organisation_id}/{dataset_id}",
+                        MaxKeys=1,
                     )
-                    return True
+                    if resp.get("Contents"):
+                        return True
                 except Exception:
                     pass
 
-            # Fallback check for dataset_id prefix in MinIO
-            try:
-                client = self._make_client()
-                prefixes = [f"{organisation_id}/{dataset_id}" if organisation_id else None, dataset_id]
-                for p in filter(None, prefixes):
-                    resp = client.list_objects_v2(Bucket=self._bucket, Prefix=p, MaxKeys=1)
-                    if resp.get("Contents"):
-                        return True
-            except Exception:
-                pass
-
-            # Fallback check for LocalFileSystemBackend
+            # Fallback check for LocalFileSystemBackend (strictly within same org scope)
             try:
                 from app.ingestion.storage_backend import LocalFileSystemBackend  # noqa: PLC0415
-                if LocalFileSystemBackend().exists(dataset_id, filename, organisation_id):
+                local = LocalFileSystemBackend()
+                if organisation_id:
+                    return os.path.isfile(local._build_path(dataset_id, filename, organisation_id))
+                if local.exists(dataset_id, filename, None):
                     return True
             except Exception:
                 pass
@@ -270,21 +272,11 @@ class MinIOStorageBackend:
                 body = response["Body"].read()
                 object_key = candidate_key
             except Exception:
-                if organisation_id:
-                    legacy_key = self._build_key(dataset_id, filename, None)
-                    try:
-                        response = client.get_object(Bucket=self._bucket, Key=legacy_key)
-                        body = response["Body"].read()
-                        object_key = legacy_key
-                    except Exception:
-                        pass
+                pass
 
-        # 2. If not found by candidate key, search by dataset_id prefix
+        # 2. If not found by candidate key, search strictly within the tenant prefix
         if body is None:
-            prefixes_to_try = []
-            if organisation_id:
-                prefixes_to_try.append(f"{organisation_id}/{dataset_id}")
-            prefixes_to_try.append(dataset_id)
+            prefixes_to_try = [f"{organisation_id}/{dataset_id}"] if organisation_id else [dataset_id]
 
             for prefix in prefixes_to_try:
                 try:
@@ -299,13 +291,13 @@ class MinIOStorageBackend:
                 except Exception:
                     pass
 
-            # 3. If still not found (e.g. organisation_id was not provided), search across the bucket
-            if body is None:
+            # 3. Unscoped prefix-free bucket search is permitted ONLY when no organisation_id scope exists
+            if body is None and not organisation_id:
                 try:
                     paginator = client.get_paginator("list_objects_v2")
                     for page in paginator.paginate(Bucket=self._bucket):
                         for obj in page.get("Contents", []):
-                            if dataset_id in obj["Key"]:
+                            if f"{dataset_id}_" in obj["Key"] or obj["Key"].startswith(dataset_id):
                                 found_key = obj["Key"]
                                 response = client.get_object(Bucket=self._bucket, Key=found_key)
                                 body = response["Body"].read()
@@ -317,16 +309,13 @@ class MinIOStorageBackend:
                     pass
 
         if body is None:
-            # Check if file exists in local uploads directory
+            # Check if file exists in local uploads directory (strictly within same org scope)
             try:
                 from app.ingestion.storage_backend import LocalFileSystemBackend  # noqa: PLC0415
                 local_backend = LocalFileSystemBackend()
                 candidate_local = local_backend.resolve_path(dataset_id, filename or "dataset.csv", organisation_id)
                 if os.path.isfile(candidate_local):
                     return candidate_local
-                candidate_unscoped = local_backend.resolve_path(dataset_id, filename or "dataset.csv", None)
-                if os.path.isfile(candidate_unscoped):
-                    return candidate_unscoped
             except Exception:
                 pass
 
@@ -388,10 +377,15 @@ class MinIOStorageBackend:
         filename: str,
         organisation_id: str | None = None,
     ) -> str:
-        """Construct the object key ``[<organisation_id>/]{dataset_id}_{filename}``."""
+        """Construct sanitized object key ``[<organisation_id>/]{dataset_id}_{filename}``."""
+        safe_ds = validate_safe_id(dataset_id, "dataset_id", raise_http=False)
+        clean_name = os.path.basename((filename or "").replace("\\", "/").strip())
+        if not clean_name or clean_name in (".", "..") or ".." in clean_name or "\x00" in clean_name:
+            raise ValueError(f"Unsafe dataset filename for object key: {filename!r}")
         if organisation_id:
-            return f"{organisation_id}/{dataset_id}_{filename}"
-        return f"{dataset_id}_{filename}"
+            safe_org = validate_safe_id(str(organisation_id), "organisation_id", raise_http=False)
+            return f"{safe_org}/{safe_ds}_{clean_name}"
+        return f"{safe_ds}_{clean_name}"
 
     def __repr__(self) -> str:  # pragma: no cover
         return (

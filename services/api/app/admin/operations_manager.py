@@ -13,6 +13,7 @@ from typing import Any, Dict, List
 from uuid import uuid4
 
 from app.admin._storage import OPERATIONS_DIR, atomic_write, ensure_dir
+from app.core.security import resolve_safe_path, validate_safe_id
 from app.schemas.admin import OperationsDashboard, WorkerStatus
 
 
@@ -52,8 +53,10 @@ def get_failed_jobs() -> List[Dict[str, Any]]:
 def _signal_job(job_id: str, action: str) -> None:
     """Write an atomic job signal file — append-only, does not mutate job store."""
     ensure_dir(OPERATIONS_DIR)
+    safe_job_id = validate_safe_id(job_id, "job_id", raise_http=False)
+    safe_action = validate_safe_id(action, "action", raise_http=False)
     signal_id = uuid4().hex[:8]
-    path = os.path.join(OPERATIONS_DIR, f"{job_id}_{action}_{signal_id}.json")
+    path = str(resolve_safe_path(OPERATIONS_DIR, f"{safe_job_id}_{safe_action}_{signal_id}.json", raise_http=False))
     payload = json.dumps(
         {"job_id": job_id, "action": action, "timestamp": datetime.now(timezone.utc).isoformat()}
     )

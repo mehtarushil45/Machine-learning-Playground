@@ -63,6 +63,8 @@ _ENDPOINTS_DIR = os.path.join(_V6A_ROOT, "endpoints")
 
 _REGISTRY_LOCK = Lock()
 
+from app.core.security import resolve_safe_path, validate_safe_id
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -99,7 +101,8 @@ def _read_json(path: str, default: Any = None) -> Any:
 
 
 def _deployment_dir(deployment_id: str) -> str:
-    return os.path.join(_V6A_ROOT, deployment_id)
+    safe_id = validate_safe_id(deployment_id, "deployment_id", raise_http=False)
+    return str(resolve_safe_path(_V6A_ROOT, safe_id, raise_http=False))
 
 
 def _metadata_path(deployment_id: str) -> str:
@@ -316,6 +319,8 @@ def _summary(record: Dict[str, Any]) -> Dict[str, Any]:
         "model_family":        record.get("model_family"),
         "endpoint_name":       record.get("endpoint_name"),
         "created_by":          record.get("created_by"),
+        "owner_id":            record.get("owner_id"),
+        "organisation_id":     record.get("organisation_id"),
         "created_at":          record.get("created_at"),
         "updated_at":          record.get("updated_at"),
     }

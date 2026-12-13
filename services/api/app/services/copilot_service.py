@@ -12,11 +12,13 @@ import asyncio
 import json
 import logging
 import os
+import re
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional
 
 from app.config import settings
+from app.core.security import validate_outbound_url
 
 logger = logging.getLogger(__name__)
 
@@ -225,13 +227,14 @@ class CopilotService:
                 return await cls._call_gemini(api_key, model, system_instructions, prompt, chat_history)
         except Exception as exc:
             logger.exception("AI Copilot request failed: %s", exc)
+            safe_err = re.sub(r"([?&]key=)[^&\s]+", r"\1***", str(exc))
             return {
-                "reply": f"❌ **[Copilot Connection Error]**\n\nFailed to reach AI provider `{provider}`: {str(exc)}",
+                "reply": f"❌ **[Copilot Connection Error]**\n\nFailed to reach AI provider `{provider}`: {safe_err}",
                 "provider": provider,
                 "model": model,
                 "allowed": True,
                 "configured": True,
-                "error": str(exc),
+                "error": safe_err,
             }
 
     _GEMINI_FALLBACK_MODELS = (
@@ -282,8 +285,9 @@ class CopilotService:
 
         last_err = ""
         for m in models_to_try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent?key={api_key}"
-            status, data, err_msg = await asyncio.to_thread(_sync_http_post, url, payload)
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+            headers = {"x-goog-api-key": api_key} if api_key else {}
+            status, data, err_msg = await asyncio.to_thread(_sync_http_post, url, payload, headers)
             if status == 200:
                 candidates = data.get("candidates", [])
                 if not candidates:
@@ -331,7 +335,12 @@ class CopilotService:
         provider: str,
     ) -> Dict[str, Any]:
         """Invoke OpenAI / Groq / Ollama / Custom compatible endpoint."""
-        endpoint = f"{base_url.rstrip('/')}/chat/completions"
+        safe_base_url = validate_outbound_url(
+            base_url,
+            allow_private=(provider == "ollama"),
+            raise_http=False,
+        )
+        endpoint = f"{safe_base_url}/chat/completions"
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"

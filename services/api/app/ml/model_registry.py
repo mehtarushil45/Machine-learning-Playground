@@ -40,6 +40,8 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from app.core.security import resolve_safe_path, validate_safe_id
+
 logger = logging.getLogger("apex_ml.model_registry")
 
 # ---------------------------------------------------------------------------
@@ -86,7 +88,8 @@ def _save_index(records: List[Dict[str, Any]]) -> None:
 
 
 def _model_dir(model_id: str) -> str:
-    return os.path.join(_REGISTRY_ROOT, model_id)
+    safe_id = validate_safe_id(model_id, "model_id", raise_http=False)
+    return str(resolve_safe_path(_REGISTRY_ROOT, safe_id, raise_http=False))
 
 
 def _metadata_path(model_id: str) -> str:

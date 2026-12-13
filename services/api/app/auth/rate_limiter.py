@@ -17,6 +17,8 @@ from collections import defaultdict
 from typing import Dict, List
 from fastapi import HTTPException, Request, status
 
+from app.config import settings
+from app.core.security import get_trusted_client_ip
 from app.redis_client import get_redis
 
 logger = logging.getLogger(__name__)
@@ -27,13 +29,8 @@ _in_memory_account_fails: Dict[str, dict] = {}
 
 
 def get_client_ip(request: Request) -> str:
-    """Extract client IP from headers or client socket."""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    if request.client and request.client.host:
-        return request.client.host
-    return "127.0.0.1"
+    """Extract client IP, trusting X-Forwarded-For only from configured proxies."""
+    return get_trusted_client_ip(request, settings.trusted_proxy_list)
 
 
 async def check_ip_rate_limit(

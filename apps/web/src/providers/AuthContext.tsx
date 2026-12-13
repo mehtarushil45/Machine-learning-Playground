@@ -149,10 +149,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // ── Session restore on mount ────────────────────────────────────────────
   const restoreSession = useCallback(async () => {
     try {
-      const stored = typeof localStorage !== 'undefined' ? localStorage.getItem('access_token') : null
-      if (stored && !getInMemoryAccessToken()) {
-        setInMemoryAccessToken(stored)
-      }
       const res = await authFetch('/auth/me')
       if (res.ok) {
         const profile: AuthUser = await res.json()
@@ -228,12 +224,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const data = await res.json().catch(() => ({}))
     if (data.access_token) {
       setInMemoryAccessToken(data.access_token)
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem('access_token', data.access_token)
-      }
-    }
-    if (data.refresh_token && typeof localStorage !== 'undefined') {
-      localStorage.setItem('refresh_token', data.refresh_token)
     }
 
     // Fetch updated profile after login
@@ -283,12 +273,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const resData = await res.json().catch(() => ({}))
       if (resData.access_token) {
         setInMemoryAccessToken(resData.access_token)
-        if (typeof localStorage !== 'undefined') {
-          localStorage.setItem('access_token', resData.access_token)
-        }
-      }
-      if (resData.refresh_token && typeof localStorage !== 'undefined') {
-        localStorage.setItem('refresh_token', resData.refresh_token)
       }
 
       // Fetch updated profile
@@ -374,10 +358,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Server unavailable — still clear local in-memory state
     } finally {
       setInMemoryAccessToken(null)
-      if (typeof localStorage !== 'undefined') {
-        localStorage.removeItem('access_token')
-        localStorage.removeItem('refresh_token')
-      }
       setUser(null)
     }
   }, [])
@@ -390,10 +370,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Server unavailable — still clear local in-memory state
     } finally {
       setInMemoryAccessToken(null)
-      if (typeof localStorage !== 'undefined') {
-        localStorage.removeItem('access_token')
-        localStorage.removeItem('refresh_token')
-      }
       setUser(null)
     }
   }, [])

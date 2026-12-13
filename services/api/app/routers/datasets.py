@@ -35,6 +35,7 @@ from typing import Annotated, Any, Optional
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.security import resolve_safe_path, validate_safe_id
 from app.dependencies import CurrentUser, get_db
 from app.models.dataset import Dataset, DatasetStatus
 from app.rate_limiter import limiter
@@ -704,53 +705,66 @@ async def get_dataset_profile(
 ) -> DatasetProfileResponse:
     """Analyze and return comprehensive schema, statistics, and quality profile for a dataset."""
     org_id_str = str(current_user.organisation_id)
-    org_dir = os.path.join(settings.upload_dir, org_id_str)
+    validate_safe_id(dataset_id, label="dataset_id")
+    org_dir = str(resolve_safe_path(settings.upload_dir, org_id_str))
 
     matched_filename = None
     matched_file_path = None
     prefix = f"{dataset_id}_"
 
-    # Query DB metadata if available
+    # Query DB metadata if available (enforce tenant boundary when record exists)
     ds_version = "v1"
     ds_content_hash = None
+    db_record_any_org = False
     if db is not None:
         try:
             ds_uuid = uuid.UUID(dataset_id)
-            stmt = select(Dataset).where(
-                Dataset.id == ds_uuid,
-                Dataset.organisation_id == current_user.organisation_id,
-            )
+            stmt = select(Dataset).where(Dataset.id == ds_uuid)
             res = await db.execute(stmt)
-            ds_record = res.scalar_one_or_none()
-            if ds_record:
-                ds_version = getattr(ds_record, "version", "v1") or "v1"
-                ds_content_hash = getattr(ds_record, "content_hash", None)
+            ds_any = res.scalar_one_or_none()
+            ds_org = getattr(ds_any, "organisation_id", None) if ds_any is not None else None
+            if ds_any is not None and isinstance(ds_org, (uuid.UUID, str)):
+                db_record_any_org = True
+                if str(ds_org) != org_id_str:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Dataset with ID '{dataset_id}' was not found on server.",
+                    )
+                ds_version = getattr(ds_any, "version", "v1") or "v1"
+                ds_content_hash = getattr(ds_any, "content_hash", None)
+                if ds_any.file_path and os.path.isfile(ds_any.file_path):
+                    matched_file_path = ds_any.file_path
+                    matched_filename = ds_any.name or os.path.basename(ds_any.file_path)
+        except HTTPException:
+            raise
         except Exception as db_exc:
             logger.debug("Could not retrieve dataset DB record for profile metadata: %s", db_exc)
 
     # 1. Search in organisation-scoped upload directory
-    if os.path.exists(org_dir):
+    if not matched_file_path and os.path.exists(org_dir):
         for fname in os.listdir(org_dir):
             if fname == dataset_id or fname.startswith(prefix):
                 matched_filename = fname[len(prefix) :] if fname.startswith(prefix) else fname
                 matched_file_path = os.path.join(org_dir, fname)
                 break
 
-    # 2. Fallback search in base upload_dir for legacy unscoped datasets
-    if not matched_file_path and os.path.exists(settings.upload_dir):
-        for fname in os.listdir(settings.upload_dir):
-            fpath = os.path.join(settings.upload_dir, fname)
-            if os.path.isfile(fpath) and (fname == dataset_id or fname.startswith(prefix)):
-                matched_filename = fname[len(prefix) :] if fname.startswith(prefix) else fname
-                matched_file_path = fpath
-                break
+    # 2. Search shared pitfalls or top-level unscoped uploads only if no DB record exists
+    if not matched_file_path and not db_record_any_org:
+        pitfalls_dir = os.path.join(settings.upload_dir, "pitfalls")
+        if os.path.isdir(pitfalls_dir):
+            for fname in os.listdir(pitfalls_dir):
+                fpath = os.path.join(pitfalls_dir, fname)
+                if os.path.isfile(fpath) and (fname == dataset_id or fname.startswith(prefix)):
+                    matched_filename = fname[len(prefix) :] if fname.startswith(prefix) else fname
+                    matched_file_path = fpath
+                    break
 
-    # 3. Fallback search in configured StorageBackend / MinIO
+    # 3. Scoped fallback search in configured StorageBackend / MinIO
     if not matched_file_path or not os.path.isfile(matched_file_path):
         try:
             from services.worker.core.dataset_loader import find_dataset_path
 
-            resolved_path = find_dataset_path(dataset_id)
+            resolved_path = find_dataset_path(dataset_id, organisation_id=org_id_str)
             if resolved_path and os.path.isfile(resolved_path):
                 matched_file_path = resolved_path
                 matched_filename = os.path.basename(resolved_path)
@@ -837,47 +851,58 @@ async def get_dataset_preview(
 ) -> DatasetPreviewResponse:
     """Retrieve top N preview rows for a dataset directly from disk via DuckDB zero-copy streaming."""
     org_id_str = str(current_user.organisation_id)
-    org_dir = os.path.join(settings.upload_dir, org_id_str)
+    validate_safe_id(dataset_id, label="dataset_id")
+    org_dir = str(resolve_safe_path(settings.upload_dir, org_id_str))
     prefix = f"{dataset_id}_"
     matched_file_path = None
+    db_record_any_org = False
+
+    # Enforce DB tenant ownership first when DB record exists
+    if db is not None:
+        try:
+            ds_uuid = uuid.UUID(dataset_id)
+            stmt = select(Dataset).where(Dataset.id == ds_uuid)
+            res = await db.execute(stmt)
+            ds_any = res.scalar_one_or_none()
+            ds_org = getattr(ds_any, "organisation_id", None) if ds_any is not None else None
+            if ds_any is not None and isinstance(ds_org, (uuid.UUID, str)):
+                db_record_any_org = True
+                if str(ds_org) != org_id_str:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail=f"Dataset with ID '{dataset_id}' was not found on server.",
+                    )
+                if ds_any.file_path and os.path.isfile(ds_any.file_path):
+                    matched_file_path = ds_any.file_path
+        except HTTPException:
+            raise
+        except Exception:
+            pass
 
     # 1. Search in organisation-scoped upload directory
-    if os.path.exists(org_dir):
+    if not matched_file_path and os.path.exists(org_dir):
         for fname in os.listdir(org_dir):
             if fname == dataset_id or fname.startswith(prefix):
                 matched_file_path = os.path.join(org_dir, fname)
                 break
 
-    # 2. Fallback search in base upload_dir
-    if not matched_file_path and os.path.exists(settings.upload_dir):
-        for fname in os.listdir(settings.upload_dir):
-            fpath = os.path.join(settings.upload_dir, fname)
-            if os.path.isfile(fpath) and (fname == dataset_id or fname.startswith(prefix)):
-                matched_file_path = fpath
-                break
+    # 2. Search shared pitfalls only when no DB record exists
+    if not matched_file_path and not db_record_any_org:
+        pitfalls_dir = os.path.join(settings.upload_dir, "pitfalls")
+        if os.path.isdir(pitfalls_dir):
+            for fname in os.listdir(pitfalls_dir):
+                fpath = os.path.join(pitfalls_dir, fname)
+                if os.path.isfile(fpath) and (fname == dataset_id or fname.startswith(prefix)):
+                    matched_file_path = fpath
+                    break
 
-    # 3. Fallback search in worker candidate loader
+    # 3. Scoped fallback search in worker candidate loader
     if not matched_file_path or not os.path.isfile(matched_file_path):
         try:
             from services.worker.core.dataset_loader import find_dataset_path
-            resolved_path = find_dataset_path(dataset_id)
+            resolved_path = find_dataset_path(dataset_id, organisation_id=org_id_str)
             if resolved_path and os.path.isfile(resolved_path):
                 matched_file_path = resolved_path
-        except Exception:
-            pass
-
-    # 4. Fallback search in Database record if available
-    if not matched_file_path and db is not None:
-        try:
-            ds_uuid = uuid.UUID(dataset_id)
-            stmt = select(Dataset).where(
-                Dataset.id == ds_uuid,
-                Dataset.organisation_id == current_user.organisation_id,
-            )
-            res = await db.execute(stmt)
-            ds_record = res.scalar_one_or_none()
-            if ds_record and ds_record.file_path and os.path.isfile(ds_record.file_path):
-                matched_file_path = ds_record.file_path
         except Exception:
             pass
 
@@ -971,12 +996,13 @@ async def get_dataset_preview(
 async def get_dataset_health(
     dataset_id: str,
     current_user: CurrentUser,
+    db: Annotated[Optional[AsyncSession], Depends(get_db)] = None,
 ) -> DatasetHealthResponse:
     """Evaluate and return dataset health score, grade, warnings, issues, and recommendations.
 
     Consumes DatasetProfileResponse (single source of truth). Does NOT re-parse raw files.
     """
-    profile = await get_dataset_profile(dataset_id, current_user)
+    profile = await get_dataset_profile(dataset_id, current_user, db=db)
     return health_service.evaluate_health(profile)
 
 
@@ -995,7 +1021,7 @@ async def get_dataset_recommendations(
     Consumes DatasetProfileResponse and DatasetHealthResponse (sources of truth).
     Optionally attaches latest completed evidence-based benchmark if available.
     """
-    profile = await get_dataset_profile(dataset_id, current_user)
+    profile = await get_dataset_profile(dataset_id, current_user, db=db)
     health = health_service.evaluate_health(profile)
     resp = recommendation_service.generate_recommendations(profile, health)
 

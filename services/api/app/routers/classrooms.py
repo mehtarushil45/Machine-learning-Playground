@@ -25,21 +25,28 @@ import logging
 import os
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
 from uuid import UUID
 
 import numpy as np
 import pandas as pd
-from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import select, func, and_, or_, desc, asc
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.core.permissions import Permission, check_user_permission, has_permission
+from app.core.security import (
+    extract_role_value,
+    get_trusted_client_ip,
+    is_tenant_record_visible,
+    resolve_safe_path,
+)
 from app.database import AsyncSessionLocal
-from app.dependencies import CurrentUser, OptionalCurrentUser, get_current_user
+from app.dependencies import CurrentUser, OptionalCurrentUser, get_current_active_user, get_current_user
 from app.models.classroom import (
     Assignment,
     Classroom,
@@ -135,15 +142,99 @@ def _get_session_lock(student_id: str, exam_id: str) -> asyncio.Lock:
     return _SESSION_LOCKS[key]
 
 
-def _resolve_student_id(request: Optional[Request] = None, current_user: OptionalCurrentUser = None) -> str:
-    """Resolve student identity from auth token or X-User-Id header for complete session isolation (D3)."""
-    if current_user and hasattr(current_user, "id"):
+def _resolve_student_id(current_user: Any) -> str:
+    """Resolve authenticated student identity strictly from verified CurrentUser."""
+    if current_user is not None and getattr(current_user, "id", None) is not None:
         return str(current_user.id)
-    if request is not None and hasattr(request, "headers"):
-        header_val = request.headers.get("x-user-id")
-        if header_val and header_val.strip():
-            return header_val.strip()
-    return "guest-student"
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required for lab exam access.",
+    )
+
+
+_INSTRUCTOR_ROLES = frozenset({
+    "faculty",
+    "org_admin",
+    "admin",
+    "platform_admin",
+    "platform_owner",
+    "lab_coordinator",
+    "reviewer",
+    "super_admin",
+})
+
+
+def _is_platform_admin(user: Any) -> bool:
+    return extract_role_value(getattr(user, "role", None)).lower() in ("platform_owner", "platform_admin")
+
+
+def _is_instructor_user(user: Any) -> bool:
+    role_val = extract_role_value(getattr(user, "role", None)).lower()
+    if role_val in _INSTRUCTOR_ROLES:
+        return True
+    try:
+        return has_permission(user.role, Permission.SUBMISSION_EVALUATE) or has_permission(user.role, Permission.CLASSROOM_MANAGE)
+    except Exception:
+        return False
+
+
+def _assert_same_org(
+    entity_org_id: Any,
+    current_user: Any,
+    detail: str = "Access denied: resource belongs to another organisation.",
+) -> None:
+    if _is_platform_admin(current_user):
+        return
+    if entity_org_id is None:
+        return
+    caller_org = str(getattr(current_user, "organisation_id", "") or "")
+    if not caller_org or str(entity_org_id) != caller_org:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+
+def _assert_exam_org_access(exam: Optional[Dict[str, Any]], current_user: Any) -> None:
+    if not exam:
+        return
+    _assert_same_org(
+        exam.get("organisation_id"),
+        current_user,
+        detail="Access denied: lab exam belongs to another organisation.",
+    )
+
+
+async def _require_classroom_owner(
+    db: AsyncSession,
+    classroom_id: UUID,
+    current_user: User,
+    detail: str = "Only the classroom owner can perform this action.",
+) -> Classroom:
+    res_c = await db.execute(select(Classroom).where(Classroom.id == classroom_id))
+    classroom = res_c.scalar_one_or_none()
+    if not classroom:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
+    _assert_same_org(classroom.organisation_id, current_user)
+    if classroom.faculty_id != current_user.id and not _is_platform_admin(current_user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+    return classroom
+
+
+def _find_student_session(
+    student_id: str,
+    exam_id: str,
+    sessions: Dict[str, Dict[str, Any]],
+) -> tuple[str, Dict[str, Any]]:
+    """Resolve only the authenticated student's own session for *exam_id* (or clean suffix)."""
+    session_key = f"{student_id}:{exam_id}"
+    session_data = sessions.get(session_key)
+    if session_data:
+        return session_key, session_data
+    clean_id = exam_id.replace("exam-", "")
+    alt_key = f"{student_id}:{clean_id}"
+    alt_data = sessions.get(alt_key)
+    if alt_data:
+        return alt_key, alt_data
+    return session_key, {}
 
 
 # ---------------------------------------------------------------------------
@@ -173,64 +264,76 @@ _STUDENT_LAB_SESSIONS: Dict[str, Dict[str, Any]] = {}
 _ASSIGNMENT_TEMPLATES: Dict[str, Dict[str, Any]] = {}
 
 
-def _resolve_dataset_filepath(dataset_id_or_name: Optional[str], code: Optional[str] = None) -> Optional[str]:
-    """Dynamically resolve the filesystem path for any dataset identifier, filename, or code reference."""
+def _resolve_dataset_filepath(
+    dataset_id_or_name: Optional[str],
+    code: Optional[str] = None,
+    organisation_id: Optional[str] = None,
+) -> Optional[str]:
+    """Safely resolve a dataset file strictly within permitted uploads storage."""
     target = (dataset_id_or_name or "").strip()
 
-    # 1. If target is empty, try to extract a csv/parquet filename from code
     if not target and code:
         match = re.search(r'''pd\.read_(?:csv|parquet)\(\s*['"]([^'"]+)['"]\s*\)''', code)
         if match:
             target = match.group(1).strip()
 
-    if not target:
+    if not target or "\x00" in target:
         return None
 
-    # 2. Direct absolute or relative path check
-    if os.path.isfile(target):
-        return os.path.abspath(target)
+    uploads_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads"))
+    uploads_root = Path(uploads_dir).resolve()
+    allowed_exts = (".csv", ".parquet", ".pq")
 
-    # 3. Use dataset_loader's find_dataset_path
+    base_candidate = os.path.basename(target.replace("\\", "/"))
+    if not base_candidate or base_candidate in (".", ".."):
+        return None
+
+    # 1. Use dataset_loader's org-aware find_dataset_path and enforce containment/extension
     try:
         from services.worker.core.dataset_loader import find_dataset_path
-        found = find_dataset_path(target)
+        found = find_dataset_path(target, organisation_id=organisation_id)
         if found and os.path.isfile(found):
-            return os.path.abspath(found)
+            resolved_found = Path(found).resolve()
+            if resolved_found.suffix.lower() in allowed_exts and (
+                resolved_found.is_relative_to(uploads_root) or organisation_id is not None
+            ):
+                return str(resolved_found)
     except Exception:
         pass
 
-    # 4. Search uploads directory and its subdirectories
-    uploads_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads"))
-    if os.path.exists(uploads_dir):
-        # Direct basename check
-        cand = os.path.join(uploads_dir, os.path.basename(target))
-        if os.path.isfile(cand):
-            return cand
+    # 2. Search safely inside uploads_dir only (never read arbitrary host paths)
+    if os.path.exists(uploads_dir) and ".." not in target.replace("\\", "/").split("/"):
+        if base_candidate.lower().endswith(allowed_exts):
+            try:
+                cand = resolve_safe_path(uploads_dir, base_candidate, raise_http=False)
+                if cand.is_file():
+                    return str(cand)
+            except Exception:
+                pass
 
-        # Partial or stripped match in uploads root
-        clean_target = os.path.basename(target).lower()
+        clean_target = base_candidate.lower()
         for fname in os.listdir(uploads_dir):
             fpath = os.path.join(uploads_dir, fname)
-            if os.path.isfile(fpath) and fname.lower().endswith((".csv", ".parquet", ".pq")):
+            if os.path.isfile(fpath) and fname.lower().endswith(allowed_exts):
                 if clean_target in fname.lower() or fname.lower() in clean_target:
-                    return fpath
+                    return os.path.abspath(fpath)
 
-        # Search subdirectories of uploads
-        for root, dirs, files in os.walk(uploads_dir):
+        for root, _dirs, files in os.walk(uploads_dir):
             if any(skip in root for skip in ("hidden_benchmarks", "prediction_logs")):
                 continue
             for f in files:
-                if f.lower().endswith((".csv", ".parquet", ".pq")):
+                if f.lower().endswith(allowed_exts):
                     if clean_target == f.lower() or (clean_target in f.lower() and len(clean_target) > 3):
-                        return os.path.join(root, f)
+                        resolved = Path(os.path.join(root, f)).resolve()
+                        if resolved.is_relative_to(uploads_root):
+                            return str(resolved)
 
-    # 5. Extract filename from code if target couldn't be resolved
     if code and not os.path.isabs(target):
         match = re.search(r'''pd\.read_(?:csv|parquet)\(\s*['"]([^'"]+)['"]\s*\)''', code)
         if match:
             extracted = match.group(1).strip()
             if extracted != target:
-                return _resolve_dataset_filepath(extracted, None)
+                return _resolve_dataset_filepath(extracted, None, organisation_id=organisation_id)
 
     return None
 
@@ -427,6 +530,7 @@ def build_exam_from_assignment(asgn: Assignment, rubric_dict: Optional[Dict[str,
         "close_time": rubric.get("end_date"),
         "is_closed": False,
         "classroom_id": str(asgn.classroom_id) if getattr(asgn, "classroom_id", None) else None,
+        "organisation_id": str(asgn.organisation_id) if getattr(asgn, "organisation_id", None) else None,
     }
     return exam_dict
 
@@ -443,7 +547,7 @@ def _get_hidden_test_cases(exam_id: str, dataset_id: Optional[str] = None) -> Li
     if not target_ds:
         return []
     safe_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', f"{exam_id}_{target_ds}")
-    file_path = os.path.join(hidden_dir, f"{safe_name}_hidden.json")
+    file_path = str(resolve_safe_path(hidden_dir, f"{safe_name}_hidden.json", raise_http=False))
 
     csv_path = _resolve_dataset_filepath(target_ds)
 
@@ -638,8 +742,13 @@ def _run_data_quality_guardrails(code: str, features: List[str], target_col: str
 # ---------------------------------------------------------------------------
 
 @router.get("/exams", response_model=List[LabExamInfo], summary="List available practical ML lab exams")
-async def list_lab_exams(dataset_id: Optional[str] = None, db: AsyncSession = Depends(get_db)) -> List[LabExamInfo]:
-    """Return all active lab exams with problem statements, datasets, and starter templates."""
+async def list_lab_exams(
+    current_user: CurrentUser,
+    dataset_id: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+) -> List[LabExamInfo]:
+    """Return all active lab exams scoped to caller's organisation."""
+    org_id_str = str(getattr(current_user, "organisation_id", "") or "")
     if dataset_id:
         tailor_exam_for_dataset(f"exam-{dataset_id}", dataset_id)
     elif not CURATED_LAB_EXAMS:
@@ -657,7 +766,7 @@ async def list_lab_exams(dataset_id: Optional[str] = None, db: AsyncSession = De
                 tailor_exam_for_dataset(f"exam-{latest_csv}", latest_csv)
 
     try:
-        stmt = select(Assignment).limit(50)
+        stmt = select(Assignment).where(Assignment.organisation_id == current_user.organisation_id).limit(50)
         res = await db.execute(stmt)
         db_asgns = res.scalars().all()
         for asgn in db_asgns:
@@ -671,7 +780,11 @@ async def list_lab_exams(dataset_id: Optional[str] = None, db: AsyncSession = De
 
     results: List[LabExamInfo] = []
     now = datetime.now(timezone.utc)
+    is_plat = _is_platform_admin(current_user)
     for item in CURATED_LAB_EXAMS.values():
+        item_org = item.get("organisation_id")
+        if item_org and not is_plat and str(item_org) != org_id_str:
+            continue
         if dataset_id and item.get("dataset_id") != dataset_id and item.get("dataset_name") != dataset_id:
             continue
         close_t = item.get("close_time")
@@ -693,7 +806,12 @@ async def list_lab_exams(dataset_id: Optional[str] = None, db: AsyncSession = De
 
 
 @router.get("/exams/{exam_id}", response_model=LabExamInfo, summary="Get lab exam problem statement & rubric")
-async def get_lab_exam(exam_id: str, dataset_id: Optional[str] = None, db: AsyncSession = Depends(get_db)) -> LabExamInfo:
+async def get_lab_exam(
+    exam_id: str,
+    current_user: CurrentUser,
+    dataset_id: Optional[str] = None,
+    db: AsyncSession = Depends(get_db),
+) -> LabExamInfo:
     """Retrieve full lab exam problem specification, constraints, and rubric."""
     if dataset_id:
         tailor_exam_for_dataset(exam_id, dataset_id)
@@ -705,6 +823,7 @@ async def get_lab_exam(exam_id: str, dataset_id: Optional[str] = None, db: Async
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Lab exam '{exam_id}' not found.",
         )
+    _assert_exam_org_access(exam, current_user)
     now = datetime.now(timezone.utc)
     close_t = exam.get("close_time")
     is_closed = False
@@ -726,18 +845,17 @@ async def get_lab_exam(exam_id: str, dataset_id: Optional[str] = None, db: Async
 @router.get("/exams/{exam_id}/session", response_model=LabExamSessionResponse, summary="Get student lab session state")
 async def get_lab_session(
     exam_id: str,
-    request: Request = cast(Request, None),
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> LabExamSessionResponse:
-    """Retrieve student's active deployment slot, draft code, and submission status."""
-    student_id = _resolve_student_id(request, current_user)
-    session_key = f"{student_id}:{exam_id}"
+    """Retrieve authenticated student's active deployment slot, draft code, and submission status."""
+    student_id = _resolve_student_id(current_user)
+    session_key, state = _find_student_session(student_id, exam_id, _STUDENT_LAB_SESSIONS)
     exam = await _resolve_exam(exam_id, db)
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Lab exam '{exam_id}' not found.")
+    _assert_exam_org_access(exam, current_user)
 
-    state = _STUDENT_LAB_SESSIONS.get(session_key)
     if not state:
         code_draft = exam["starter_code"]
         active_dep_id = None
@@ -806,42 +924,55 @@ async def get_lab_session(
 async def report_exam_violation(
     exam_id: str,
     payload: ExamViolationReport,
-    request: Request = cast(Request, None),
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
 ) -> ExamViolationResponse:
     """Record student exam proctor violation (tab switch, window blur, or security exit)."""
     now_iso = datetime.now(timezone.utc).isoformat()
-    student_id = _resolve_student_id(request, current_user)
+    student_id = _resolve_student_id(current_user)
 
-    student_name = payload.student_name
-    student_email = payload.student_email
-    if current_user:
-        student_name = current_user.full_name or student_name or current_user.email.split("@")[0]
-        student_email = current_user.email or student_email
+    student_name = current_user.full_name or current_user.email.split("@")[0]
+    student_email = current_user.email
 
-    # Resolve classroom ID for strict classroom isolation
-    cid = payload.classroom_id
-    if not cid and request is not None and hasattr(request, "headers"):
-        cid = request.headers.get("x-classroom-id")
-    if not cid:
-        cid = CURATED_LAB_EXAMS.get(exam_id, {}).get("classroom_id")
+    # Resolve classroom ID from exam / assignment only within caller's organisation
+    cid = CURATED_LAB_EXAMS.get(exam_id, {}).get("classroom_id")
     if not cid and exam_id.startswith("exam-"):
         clean = exam_id.replace("exam-", "").strip()
         cid = CURATED_LAB_EXAMS.get(clean, {}).get("classroom_id")
     if not cid:
         try:
-            asgn_uuid = UUID(exam_id)
-            async with AsyncSessionLocal() as session:
-                res = await session.execute(select(Assignment.classroom_id).where(Assignment.id == asgn_uuid))
-                asgn_cid = res.scalar_one_or_none()
-                if asgn_cid:
-                    cid = str(asgn_cid)
+            asgn_uuid = UUID(exam_id.replace("exam-", "").strip())
+            res = await db.execute(
+                select(Assignment.classroom_id).where(
+                    Assignment.id == asgn_uuid,
+                    Assignment.organisation_id == current_user.organisation_id,
+                )
+            )
+            asgn_cid = res.scalar_one_or_none()
+            if asgn_cid:
+                cid = str(asgn_cid)
+        except Exception:
+            pass
+    if not cid and payload.classroom_id:
+        try:
+            c_uuid = UUID(payload.classroom_id)
+            c_rec = (
+                await db.execute(
+                    select(Classroom).where(
+                        Classroom.id == c_uuid,
+                        Classroom.organisation_id == current_user.organisation_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if c_rec:
+                cid = str(c_rec.id)
         except Exception:
             pass
 
     entry = {
         "exam_id": exam_id,
         "classroom_id": cid,
+        "organisation_id": str(current_user.organisation_id),
         "student_id": student_id,
         "student_name": student_name,
         "student_email": student_email,
@@ -874,26 +1005,47 @@ async def report_exam_violation(
 @router.get("/exams/{exam_id}/violations", response_model=List[ExamViolationReport], summary="Get proctor violation events for exam")
 async def get_exam_violations(
     exam_id: str,
+    current_user: CurrentUser,
     classroom_id: Optional[str] = Query(None, description="Filter violations to specific classroom"),
+    db: AsyncSession = Depends(get_db),
 ) -> List[ExamViolationReport]:
-    """Retrieve all proctor violations for an exam so instructors can monitor integrity in real time."""
-    logs = _PROCTOR_VIOLATION_LOGS.get(exam_id, [])
+    """Retrieve all proctor violations for an exam scoped to the instructor's organisation/classroom."""
+    if not _is_instructor_user(current_user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only instructors can view proctor violations.")
     if classroom_id:
-        logs = [item for item in logs if item.get("classroom_id") == classroom_id]
+        await _require_classroom_owner(db, UUID(classroom_id), current_user, detail="Only classroom owners can inspect classroom violations.")
+    caller_org = str(current_user.organisation_id)
+    is_plat = _is_platform_admin(current_user)
+    logs = _PROCTOR_VIOLATION_LOGS.get(exam_id, [])
+    logs = [
+        item for item in logs
+        if (is_plat or item.get("organisation_id") == caller_org)
+        and (not classroom_id or item.get("classroom_id") == classroom_id)
+    ]
     return [ExamViolationReport(**item) for item in reversed(logs)]
 
 
 @router.get("/violations/recent", response_model=List[ExamViolationReport], summary="Get all recent proctor violations across exams")
 async def get_recent_violations(
+    current_user: CurrentUser,
     classroom_id: Optional[str] = Query(None, description="Filter violations to specific classroom"),
+    db: AsyncSession = Depends(get_db),
 ) -> List[ExamViolationReport]:
-    """Global proctor violations feed for instructor dashboard."""
+    """Global proctor violations feed scoped to the instructor's organisation/classroom."""
+    if not _is_instructor_user(current_user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only instructors can view proctor violations.")
+    if classroom_id:
+        await _require_classroom_owner(db, UUID(classroom_id), current_user, detail="Only classroom owners can inspect classroom violations.")
+    caller_org = str(current_user.organisation_id)
+    is_plat = _is_platform_admin(current_user)
     all_violations: List[Dict[str, Any]] = []
     for logs in _PROCTOR_VIOLATION_LOGS.values():
-        all_violations.extend(logs)
+        all_violations.extend(
+            v for v in logs
+            if (is_plat or v.get("organisation_id") == caller_org)
+            and (not classroom_id or v.get("classroom_id") == classroom_id)
+        )
     all_violations.sort(key=lambda x: str(x.get("timestamp", "")), reverse=True)
-    if classroom_id:
-        all_violations = [v for v in all_violations if v.get("classroom_id") == classroom_id]
     return [ExamViolationReport(**item) for item in all_violations[:100]]
 
 
@@ -901,14 +1053,17 @@ async def get_recent_violations(
 async def save_code_draft(
     exam_id: str,
     payload: StudentDraftRequest,
-    request: Request = cast(Request, None),
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> StudentDraftResponse:
     """Save student in-progress draft code server-side to survive refreshes and restarts (E3)."""
-    student_id = _resolve_student_id(request, current_user)
-    session_key = f"{student_id}:{exam_id}"
-    session_data = _STUDENT_LAB_SESSIONS.get(session_key, {})
+    exam = await _resolve_exam(exam_id, db)
+    if exam:
+        _assert_exam_org_access(exam, current_user)
+    student_id = _resolve_student_id(current_user)
+    session_key, session_data = _find_student_session(student_id, exam_id, _STUDENT_LAB_SESSIONS)
+    if not session_data:
+        session_data = {}
 
     if session_data.get("status") == "SUBMITTED":
         raise HTTPException(
@@ -920,6 +1075,7 @@ async def save_code_draft(
     session_data["code_draft"] = payload.code
     session_data["exam_id"] = exam_id
     session_data["student_id"] = student_id
+    session_data["organisation_id"] = str(current_user.organisation_id)
     session_data["draft_saved_at"] = now_iso
     _STUDENT_LAB_SESSIONS[session_key] = session_data
 
@@ -936,15 +1092,15 @@ async def save_code_draft(
 async def copilot_proxy(
     exam_id: str,
     payload: CopilotProxyRequest,
-    request: Request = cast(Request, None),
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> CopilotProxyResponse:
     """Enforce Copilot policies server-side: 'off' | 'explain-only' | 'full'."""
-    student_id = _resolve_student_id(request, current_user)
+    _resolve_student_id(current_user)
     exam = await _resolve_exam(exam_id, db)
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Lab exam '{exam_id}' not found.")
+    _assert_exam_org_access(exam, current_user)
 
     policy = exam.get("copilot_policy", "full").lower()
 
@@ -973,11 +1129,10 @@ async def copilot_proxy(
 async def deploy_lab_model(
     exam_id: str,
     payload: LabDeployRequest,
-    request: Request = cast(Request, None),
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> LabDeployResponse:
-    """Deploy student model to dedicated lab slot.
+    """Deploy authenticated student model to dedicated lab slot.
 
     CRITICAL SINGLETON BEHAVIOR:
     Executes in-place hot reload on existing deployment slot. Rejects if exam is submitted or past deadline.
@@ -986,10 +1141,12 @@ async def deploy_lab_model(
     exam: Optional[Dict[str, Any]] = await _resolve_exam(exam_id, db)
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Lab exam '{exam_id}' not found.")
+    _assert_exam_org_access(exam, current_user)
 
-    student_id = _resolve_student_id(request, current_user)
-    session_key = f"{student_id}:{exam_id}"
-    session_data = _STUDENT_LAB_SESSIONS.get(session_key, {})
+    student_id = _resolve_student_id(current_user)
+    session_key, session_data = _find_student_session(student_id, exam_id, _STUDENT_LAB_SESSIONS)
+    if not session_data:
+        session_data = {}
 
     # A3. Server-side Submit Lock
     if session_data.get("status") == "SUBMITTED":
@@ -1008,7 +1165,15 @@ async def deploy_lab_model(
     lock = _get_session_lock(student_id, exam_id)
     async with lock:
         target_model_id = payload.model_id
-        from app.ml.model_registry import list_versions, get_latest_model
+        from app.ml.model_registry import get_model_by_id, list_versions
+
+        if target_model_id:
+            requested_meta = get_model_by_id(target_model_id)
+            if requested_meta is not None and not is_tenant_record_visible(requested_meta, current_user, resource_type="model"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Access denied: model belongs to another organisation.",
+                )
 
         if not target_model_id:
             raw_code = payload.code or session_data.get("code_draft") or exam.get("starter_code") or ""
@@ -1022,6 +1187,8 @@ async def deploy_lab_model(
                         dataset_id=dataset_id_arg,
                         filename="lab_exam.py",
                         project_id=f"lab_{exam_id}_{student_id}",
+                        owner_id=student_id,
+                        organisation_id=str(current_user.organisation_id),
                     )
                     waited = 0.0
                     while rec.status in ("queued", "running") and waited < 25.0:
@@ -1042,9 +1209,12 @@ async def deploy_lab_model(
                     logger.warning("Code compilation error during lab deploy: %s", train_exc)
 
             if not target_model_id:
-                # Only check models registered specifically for this exam's dataset
+                # Only check models registered specifically for this exam's dataset & caller's tenant
                 ds_id_lookup: Optional[str] = str(exam.get("dataset_id")) if exam.get("dataset_id") else None
-                versions = list_versions(dataset_id=ds_id_lookup)
+                versions = [
+                    v for v in list_versions(dataset_id=ds_id_lookup)
+                    if is_tenant_record_visible(v, current_user, resource_type="model")
+                ]
                 if versions:
                     target_model_id = versions[0].get("model_id")
 
@@ -1111,20 +1281,14 @@ async def deploy_lab_model(
                     m_path = reg_meta.get("model_path")
                     if (not trained_feats) and m_path and os.path.exists(m_path):
                         try:
-                            import joblib
-                            loaded_m = joblib.load(m_path)
-                            if hasattr(loaded_m, "feature_names_in_"):
-                                trained_feats = [str(c) for c in loaded_m.feature_names_in_]
-                            elif hasattr(loaded_m, "named_steps"):
-                                for s_obj in loaded_m.named_steps.values():
-                                    if hasattr(s_obj, "feature_names_in_"):
-                                        trained_feats = [str(c) for c in s_obj.feature_names_in_]
-                                        break
-                            elif hasattr(loaded_m, "steps"):
-                                for _, s_obj in loaded_m.steps:
-                                    if hasattr(s_obj, "feature_names_in_"):
-                                        trained_feats = [str(c) for c in s_obj.feature_names_in_]
-                                        break
+                            from app.services.code_execution_service import _introspect_artifact_in_sandbox
+                            safe_env = {
+                                k: v
+                                for k, v in os.environ.items()
+                                if k in {"PATH", "SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE"}
+                            }
+                            inspected = await _introspect_artifact_in_sandbox(m_path, os.path.dirname(m_path), safe_env)
+                            trained_feats = [str(c) for c in (inspected.get("feature_columns") or [])]
                         except Exception:
                             pass
 
@@ -1177,6 +1341,7 @@ async def deploy_lab_model(
         _STUDENT_LAB_SESSIONS[session_key] = {
             "exam_id": exam_id,
             "student_id": student_id,
+            "organisation_id": str(current_user.organisation_id),
             "active_deployment_id": dep_id,
             "deployment": lab_deployment,
             "slot_status": "RUNNING",
@@ -1207,72 +1372,23 @@ async def deploy_lab_model(
 async def predict_lab_slot(
     exam_id: str,
     payload: Dict[str, Any],
-    request: Request = cast(Request, None),
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Execute live test prediction for active student lab slot."""
-    student_id = _resolve_student_id(request, current_user)
-    session_key = f"{student_id}:{exam_id}"
-    session_data = _STUDENT_LAB_SESSIONS.get(session_key, {})
+    """Execute live test prediction strictly for the authenticated student's own lab slot."""
+    exam = await _resolve_exam(exam_id, db)
+    if exam:
+        _assert_exam_org_access(exam, current_user)
+    student_id = _resolve_student_id(current_user)
+    _, session_data = _find_student_session(student_id, exam_id, _STUDENT_LAB_SESSIONS)
     dep_info = session_data.get("deployment")
 
-    # Multi-level fallback resolution to guarantee resilient session lookup
-    clean_id = exam_id.replace("exam-", "")
-    if not dep_info:
-        for alt_key in (f"{student_id}:{clean_id}", f"guest-student:{exam_id}", f"guest-student:{clean_id}"):
-            if alt_key in _STUDENT_LAB_SESSIONS and _STUDENT_LAB_SESSIONS[alt_key].get("deployment"):
-                session_data = _STUDENT_LAB_SESSIONS[alt_key]
-                dep_info = session_data.get("deployment")
-                break
-
-    if not dep_info and payload.get("deployment_id"):
-        target_dep_id = payload.get("deployment_id")
-        for s in _STUDENT_LAB_SESSIONS.values():
-            if s.get("active_deployment_id") == target_dep_id or s.get("deployment", {}).get("deployment_id") == target_dep_id:
-                session_data = s
-                dep_info = s.get("deployment")
-                break
-
-    if not dep_info:
-        for k, s in _STUDENT_LAB_SESSIONS.items():
-            if (k.endswith(f":{exam_id}") or k.endswith(f":{clean_id}")) and s.get("deployment"):
-                session_data = s
-                dep_info = s.get("deployment")
-                break
-
-    # If session was cleared (e.g. server restart), reconstruct from latest registered model
-    if not dep_info:
-        from app.ml.model_registry import get_latest_model
-        latest_m = get_latest_model()
-        if latest_m:
-            target_model_id = latest_m["model_id"]
-            dep_id = payload.get("deployment_id") or f"lab-slot-restored"
-            feats = latest_m.get("feature_columns") or []
-            dep_info = {
-                "deployment_id": dep_id,
-                "model_id": target_model_id,
-                "model_version": "v1.0.0",
-                "status": "RUNNING",
-                "is_updated_in_place": True,
-                "endpoint_path": f"/api/v1/classrooms/exams/{exam_id}/predict",
-                "sample_inputs": {f: 0.0 for f in feats},
-                "input_schema": {f: {"type": "numeric"} for f in feats},
-                "feature_columns": feats,
-                "target_column": latest_m.get("target_column", "target"),
-                "metrics": {"median_latency_ms": 12.5, "p95_latency_ms": 18.0},
-                "version_count": 1,
-                "deployed_at": datetime.now(timezone.utc).isoformat(),
-                "logs": [],
-            }
-            session_data = {
-                "exam_id": exam_id,
-                "student_id": student_id,
-                "active_deployment_id": dep_id,
-                "deployment": dep_info,
-                "slot_status": "RUNNING",
-            }
-            _STUDENT_LAB_SESSIONS[session_key] = session_data
+    requested_dep_id = payload.get("deployment_id")
+    if dep_info and requested_dep_id and dep_info.get("deployment_id") != requested_dep_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: deployment slot belongs to another student or session.",
+        )
 
     slot_status = session_data.get("slot_status", dep_info.get("status") if dep_info else "STOPPED")
 
@@ -1381,25 +1497,12 @@ async def predict_lab_slot(
 @router.get("/exams/{exam_id}/deployment", summary="Get active lab deployment slot")
 async def get_lab_deployment(
     exam_id: str,
-    request: Request = cast(Request, None),
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
-    """Retrieve active lab deployment slot for student session restore."""
-    student_id = _resolve_student_id(request, current_user)
-    session_key = f"{student_id}:{exam_id}"
-    session_data = _STUDENT_LAB_SESSIONS.get(session_key, {})
+    """Retrieve active lab deployment slot for the authenticated student."""
+    student_id = _resolve_student_id(current_user)
+    _, session_data = _find_student_session(student_id, exam_id, _STUDENT_LAB_SESSIONS)
     dep_info = session_data.get("deployment")
-    clean_id = exam_id.replace("exam-", "")
-    if not dep_info:
-        for alt_key in (f"{student_id}:{clean_id}", f"guest-student:{exam_id}", f"guest-student:{clean_id}"):
-            if alt_key in _STUDENT_LAB_SESSIONS and _STUDENT_LAB_SESSIONS[alt_key].get("deployment"):
-                dep_info = _STUDENT_LAB_SESSIONS[alt_key].get("deployment")
-                break
-    if not dep_info:
-        for k, s in _STUDENT_LAB_SESSIONS.items():
-            if (k.endswith(f":{exam_id}") or k.endswith(f":{clean_id}")) and s.get("deployment"):
-                dep_info = s.get("deployment")
-                break
     if not dep_info:
         raise HTTPException(status_code=404, detail="No active lab deployment slot found.")
     return dep_info
@@ -1408,23 +1511,26 @@ async def get_lab_deployment(
 @router.get("/exams/{exam_id}/dataset-preview", summary="Preview dataset schema and sample rows for the active exam")
 async def get_exam_dataset_preview(
     exam_id: str,
+    current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
     """Return dataset preview rows, columns, and shape for the active exam."""
     exam = await _resolve_exam(exam_id, db)
     if not exam:
         raise HTTPException(status_code=404, detail=f"Lab exam '{exam_id}' not found.")
+    _assert_exam_org_access(exam, current_user)
     dataset_name = exam.get("dataset_name") or exam.get("dataset_id") or ""
-    path = _resolve_dataset_filepath(dataset_name)
+    org_id_str = str(current_user.organisation_id)
+    path = _resolve_dataset_filepath(dataset_name, organisation_id=org_id_str)
     if not path or not os.path.exists(path):
         alt_id = exam.get("dataset_id")
         if alt_id and alt_id != dataset_name:
-            path = _resolve_dataset_filepath(alt_id)
+            path = _resolve_dataset_filepath(alt_id, organisation_id=org_id_str)
     if not path or not os.path.exists(path):
         starter = exam.get("starter_code", "")
         m = re.search(r'''pd\.read_(?:csv|parquet)\(\s*['"]([^'"]+)['"]\s*\)''', starter)
         if m:
-            path = _resolve_dataset_filepath(m.group(1).strip())
+            path = _resolve_dataset_filepath(m.group(1).strip(), organisation_id=org_id_str)
 
     if not path or not os.path.exists(path):
         raise HTTPException(status_code=404, detail=f"Dataset file '{dataset_name}' not found on server.")
@@ -1445,44 +1551,49 @@ async def get_exam_dataset_preview(
 @router.post("/exams/{exam_id}/stop", summary="Stop student lab deployment slot (Part A2)")
 async def stop_lab_slot(
     exam_id: str,
-    request: Request = cast(Request, None),
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Stop active lab serving slot to test stopped state evaluation."""
-    student_id = _resolve_student_id(request, current_user)
-    session_key = f"{student_id}:{exam_id}"
-    session_data = _STUDENT_LAB_SESSIONS.get(session_key)
+    """Stop the authenticated student's active lab serving slot."""
+    student_id = _resolve_student_id(current_user)
+    session_key, session_data = _find_student_session(student_id, exam_id, _STUDENT_LAB_SESSIONS)
     if not session_data or not session_data.get("deployment"):
         raise HTTPException(status_code=404, detail="No active deployment slot found.")
     session_data["slot_status"] = "STOPPED"
     if session_data.get("deployment"):
         session_data["deployment"]["status"] = "STOPPED"
+    _STUDENT_LAB_SESSIONS[session_key] = session_data
     dep_id = session_data["deployment"].get("deployment_id") if session_data.get("deployment") else session_data.get("active_deployment_id")
     return {"message": "Lab deployment slot stopped successfully.", "deployment_id": dep_id, "status": "STOPPED"}
 
 
-@router.post("/exams/{exam_id}/reset", summary="Reset/Unlock student lab exam session for testing & practice")
+@router.post("/exams/{exam_id}/reset", summary="Reset authenticated student's unsubmitted lab session for practice")
 async def reset_lab_session(
     exam_id: str,
-    request: Request = cast(Request, None),
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Reset the student's lab session back to IN_PROGRESS so they can re-test the workflow."""
-    student_id = _resolve_student_id(request, current_user)
-    session_key = f"{student_id}:{exam_id}"
+    """Reset the authenticated student's own lab session back to IN_PROGRESS if not already submitted."""
+    student_id = _resolve_student_id(current_user)
+    session_key, existing = _find_student_session(student_id, exam_id, _STUDENT_LAB_SESSIONS)
+    if existing.get("status") == "SUBMITTED" and not _is_instructor_user(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Submitted exams are locked. Request an instructor reopen instead of resetting.",
+        )
+
     exam = CURATED_LAB_EXAMS.get(exam_id, {})
+    _assert_exam_org_access(exam, current_user)
     starter = exam.get("starter_code", "")
 
-    # Stop any running deployment slot
-    if session_key in _STUDENT_LAB_SESSIONS and _STUDENT_LAB_SESSIONS[session_key].get("deployment"):
-        _STUDENT_LAB_SESSIONS[session_key]["deployment"]["status"] = "STOPPED"
-        _STUDENT_LAB_SESSIONS[session_key]["slot_status"] = "STOPPED"
+    if existing.get("deployment"):
+        existing["deployment"]["status"] = "STOPPED"
+        existing["slot_status"] = "STOPPED"
 
     _STUDENT_LAB_SESSIONS[session_key] = {
         "exam_id": exam_id,
         "student_id": student_id,
+        "organisation_id": str(current_user.organisation_id),
         "active_deployment_id": None,
         "deployment": None,
         "code_draft": starter,
@@ -1494,13 +1605,6 @@ async def reset_lab_session(
         "submission_receipt": None,
     }
 
-    # Also clear any default/demo sessions so user is completely unlocked
-    for k in list(_STUDENT_LAB_SESSIONS.keys()):
-        if k.endswith(f":{exam_id}") or exam_id == "all":
-            _STUDENT_LAB_SESSIONS[k]["status"] = "IN_PROGRESS"
-            _STUDENT_LAB_SESSIONS[k]["is_locked"] = False
-            _STUDENT_LAB_SESSIONS[k]["submission_receipt"] = None
-
     return {
         "message": f"Lab session for exam '{exam_id}' has been reset. The editor and workflow are unlocked.",
         "exam_id": exam_id,
@@ -1511,27 +1615,18 @@ async def reset_lab_session(
 @router.post("/exams/{exam_id}/evaluate", response_model=LabEvaluateResponse, summary="Run automated rubric tests on deployed model")
 async def evaluate_lab_model(
     exam_id: str,
+    current_user: CurrentUser,
     payload: Optional[LabEvaluateRequest] = None,
-    request: Request = cast(Request, None),
-    current_user: OptionalCurrentUser = None,
     db: AsyncSession = Depends(get_db),
 ) -> LabEvaluateResponse:
-    """Execute automated benchmark test cases against the student's deployed lab model.
-
-    Enforces:
-      - Bounded concurrency queue (E1)
-      - Server-side submit lock (A3)
-      - Controlled median latency measurement (D2)
-      - Ground-truth evaluation on hidden test cases (A2, D1)
-      - Data quality guardrail checks (C4)
-    """
+    """Execute automated benchmark test cases against the authenticated student's deployed lab model."""
     exam = await _resolve_exam(exam_id, db)
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Lab exam '{exam_id}' not found.")
+    _assert_exam_org_access(exam, current_user)
 
-    student_id = _resolve_student_id(request, current_user)
-    session_key = f"{student_id}:{exam_id}"
-    session_data = _STUDENT_LAB_SESSIONS.get(session_key, {})
+    student_id = _resolve_student_id(current_user)
+    session_key, session_data = _find_student_session(student_id, exam_id, _STUDENT_LAB_SESSIONS)
 
     if session_data.get("status") == "SUBMITTED":
         raise HTTPException(
@@ -1778,19 +1873,18 @@ async def evaluate_lab_model(
 @router.post("/exams/{exam_id}/submit", response_model=LabSubmitResponse, summary="Finalize and submit lab exam (A3, C2)")
 async def submit_lab_exam(
     exam_id: str,
+    current_user: CurrentUser,
     payload: Optional[LabSubmitRequest] = None,
-    request: Request = cast(Request, None),
-    current_user: OptionalCurrentUser = None,
     db: AsyncSession = Depends(get_db),
 ) -> LabSubmitResponse:
     """Lock student lab exam submission and freeze final grade receipt immutably (A3, C2)."""
     exam = await _resolve_exam(exam_id, db)
     if not exam:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Lab exam '{exam_id}' not found.")
+    _assert_exam_org_access(exam, current_user)
 
-    student_id = _resolve_student_id(request, current_user)
-    session_key = f"{student_id}:{exam_id}"
-    session_data = _STUDENT_LAB_SESSIONS.get(session_key, {})
+    student_id = _resolve_student_id(current_user)
+    session_key, session_data = _find_student_session(student_id, exam_id, _STUDENT_LAB_SESSIONS)
 
     if session_data.get("status") == "SUBMITTED":
         raise HTTPException(
@@ -1848,31 +1942,45 @@ async def submit_lab_exam(
         "submission_receipt": receipt_data,
     }
 
-    if current_user:
+    try:
+        asgn_obj: Optional[Assignment] = None
+        clean_exam_id = exam_id.replace("exam-", "").strip()
         try:
-            stmt_c = select(Classroom).where(Classroom.organisation_id == current_user.organisation_id).order_by(Classroom.created_at.desc()).limit(1)
-            res_c = await db.execute(stmt_c)
-            class_obj = res_c.scalar_one_or_none()
+            asgn_uuid = UUID(clean_exam_id)
+            res_a = await db.execute(
+                select(Assignment).where(
+                    Assignment.id == asgn_uuid,
+                    Assignment.organisation_id == current_user.organisation_id,
+                )
+            )
+            asgn_obj = res_a.scalar_one_or_none()
+        except ValueError:
+            pass
 
-            stmt_a = select(Assignment).where(Assignment.organisation_id == current_user.organisation_id).order_by(Assignment.created_at.desc()).limit(1)
-            res_a = await db.execute(stmt_a)
+        if asgn_obj is None:
+            res_a = await db.execute(
+                select(Assignment)
+                .where(Assignment.organisation_id == current_user.organisation_id)
+                .order_by(Assignment.created_at.desc())
+                .limit(1)
+            )
             asgn_obj = res_a.scalar_one_or_none()
 
-            if class_obj and asgn_obj:
-                db_sub = Submission(
-                    organisation_id=current_user.organisation_id,
-                    assignment_id=asgn_obj.id,
-                    learner_id=current_user.id,
-                    status=SubmissionStatus.submitted,
-                    code_draft=submitted_code,
-                    active_deployment_id=submitted_dep_id,
-                    grade_score=final_score,
-                    metrics_summary=receipt_data,
-                )
-                db.add(db_sub)
-                await db.commit()
-        except Exception as exc:
-            logger.warning("Could not persist submission to DB: %s", exc)
+        if asgn_obj:
+            db_sub = Submission(
+                organisation_id=current_user.organisation_id,
+                assignment_id=asgn_obj.id,
+                learner_id=current_user.id,
+                status=SubmissionStatus.submitted,
+                code_draft=submitted_code,
+                active_deployment_id=submitted_dep_id,
+                grade_score=final_score,
+                metrics_summary=receipt_data,
+            )
+            db.add(db_sub)
+            await db.commit()
+    except Exception as exc:
+        logger.warning("Could not persist submission to DB: %s", exc)
 
     return LabSubmitResponse(
         submission_id=sub_id,
@@ -2116,9 +2224,10 @@ async def list_my_classrooms(
 )
 async def create_classroom_enhanced(
     payload: ClassroomCreateEnhanced,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> ClassroomSummary:
+    check_user_permission(current_user, Permission.CLASSROOM_CREATE)
     MAX_ACTIVE_PER_USER = 10
     active_count = (
         await db.execute(
@@ -2266,7 +2375,7 @@ async def preview_join_code(
     current_user: OptionalCurrentUser = None,
     db: AsyncSession = Depends(get_db),
 ) -> JoinPreviewResponse:
-    client_ip = request.client.host if request and request.client else "unknown-ip"
+    client_ip = get_trusted_client_ip(request, settings.trusted_proxy_list) if request else "unknown-ip"
     uid = str(current_user.id) if current_user and hasattr(current_user, "id") else None
 
     join_rate_limiter.check_allowed(uid, client_ip)
@@ -2319,7 +2428,7 @@ async def join_classroom_by_code(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> JoinClassroomResponse:
-    client_ip = request.client.host if request and request.client else "unknown-ip"
+    client_ip = get_trusted_client_ip(request, settings.trusted_proxy_list) if request else "unknown-ip"
     uid = str(current_user.id)
 
     join_rate_limiter.check_allowed(uid, client_ip)
@@ -2348,6 +2457,14 @@ async def join_classroom_by_code(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Owners cannot join their own classroom as students.",
+        )
+
+    caller_org = str(getattr(current_user, "organisation_id", "") or "")
+    if classroom.organisation_id and caller_org and str(classroom.organisation_id) != caller_org:
+        join_rate_limiter.record_failure(uid, client_ip)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=UNIFORM_JOIN_ERROR_MESSAGE,
         )
 
     join_rate_limiter.record_success(uid, client_ip)
@@ -2502,6 +2619,7 @@ async def save_my_details(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     clean_name = payload.full_name.strip()
     clean_enrollment = payload.enrollment_number.strip().upper()
@@ -2601,6 +2719,7 @@ async def get_exam_lobby(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     res_m = await db.execute(
         select(ClassroomMember).where(
@@ -2661,6 +2780,7 @@ async def start_classroom_exam(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the classroom owner can start the exam.")
@@ -2691,6 +2811,7 @@ async def enter_exam_workspace(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     res_m = await db.execute(
         select(ClassroomMember).where(
@@ -2764,6 +2885,7 @@ async def get_classroom_roster_paginated(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(
@@ -2877,6 +2999,7 @@ async def export_roster_csv(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only classroom owners can export grades.")
@@ -2934,7 +3057,8 @@ async def export_roster_csv(
             _neutralize_cell(last_act),
         ])
 
-    filename = f"classroom_{classroom.name.replace(' ', '_')}_roster.csv"
+    safe_cls_name = re.sub(r"[^A-Za-z0-9._-]", "_", classroom.name or "classroom")
+    filename = f"classroom_{safe_cls_name}_roster.csv"
     return PlainTextResponse(
         content=buf.getvalue(),
         media_type="text/csv",
@@ -2957,6 +3081,7 @@ async def inspect_participant(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(
@@ -3085,6 +3210,7 @@ async def grade_participant(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(
@@ -3181,6 +3307,7 @@ async def owner_edit_member_details(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only classroom owners can edit participant details.")
@@ -3233,6 +3360,7 @@ async def handle_member_approval(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the owner can approve or decline members.")
@@ -3275,6 +3403,7 @@ async def remove_participant(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the owner can remove participants.")
@@ -3321,6 +3450,7 @@ async def grant_time_extension(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the owner can grant extensions.")
@@ -3368,6 +3498,7 @@ async def reopen_submission(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the owner can reopen submissions.")
@@ -3414,6 +3545,7 @@ async def reset_join_code(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the owner can reset the join code.")
@@ -3459,6 +3591,7 @@ async def toggle_join_code(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the owner can toggle code status.")
@@ -3492,6 +3625,7 @@ async def archive_classroom(
     classroom = res_c.scalar_one_or_none()
     if not classroom:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Classroom not found.")
+    _assert_same_org(classroom.organisation_id, current_user)
 
     if classroom.faculty_id != current_user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the owner can archive the classroom.")
@@ -3558,17 +3692,32 @@ async def list_classrooms(
 async def invite_student(
     classroom_id: UUID,
     payload: ClassroomInviteRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
     check_user_permission(current_user, Permission.CLASSROOM_MANAGE)
+    await _require_classroom_owner(db, classroom_id, current_user, detail="Only the classroom owner can invite members.")
 
-    user_to_add: Optional[User] = None
-    if payload.email:
-        res = await db.execute(select(User).where(User.email == payload.email))
-        user_to_add = res.scalar_one_or_none()
+    if not payload.email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Student email is required.",
+        )
 
-    target_id = user_to_add.id if user_to_add else current_user.id
+    res = await db.execute(select(User).where(User.email == payload.email))
+    user_to_add = res.scalar_one_or_none()
+    if not user_to_add:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"User with email '{payload.email}' not found.",
+        )
+    _assert_same_org(
+        user_to_add.organisation_id,
+        current_user,
+        detail="Cannot enroll a user from another organisation.",
+    )
+
+    target_id = user_to_add.id
     member = ClassroomMember(
         classroom_id=classroom_id,
         user_id=target_id,
@@ -3577,7 +3726,7 @@ async def invite_student(
     db.add(member)
     await db.commit()
     return {
-        "message": f"Successfully enrolled {payload.email or target_id} into classroom.",
+        "message": f"Successfully enrolled {payload.email} into classroom.",
         "classroom_id": str(classroom_id),
         "user_id": str(target_id),
     }
@@ -3590,9 +3739,10 @@ async def invite_student(
 )
 async def get_classroom_roster(
     classroom_id: UUID,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> List[ClassroomRosterMember]:
+    await _require_classroom_owner(db, classroom_id, current_user, detail="Only classroom owners can view the participant roster.")
     stmt = (
         select(ClassroomMember, User)
         .join(User, ClassroomMember.user_id == User.id)
@@ -3621,25 +3771,20 @@ async def get_classroom_roster(
 )
 async def create_assignment(
     payload: AssignmentCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> AssignmentResponse:
-    # 1. Fetch classroom
-    stmt = select(Classroom).where(Classroom.id == payload.classroom_id)
-    res = await db.execute(stmt)
-    classroom = res.scalar_one_or_none()
-    if not classroom:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Classroom with ID '{payload.classroom_id}' not found.",
-        )
-
-    # 2. Authorization: Allow if user is classroom creator/faculty OR has ASSIGNMENT_CREATE
-    is_owner = (classroom.faculty_id == current_user.id)
-    if not is_owner and not has_permission(current_user.role, Permission.ASSIGNMENT_CREATE):
+    classroom = await _require_classroom_owner(
+        db,
+        payload.classroom_id,
+        current_user,
+        detail="Only the classroom owner may create assignments in this classroom.",
+    )
+    role_val = extract_role_value(getattr(current_user, "role", None)).lower()
+    if role_val not in _INSTRUCTOR_ROLES and not has_permission(current_user.role, Permission.ASSIGNMENT_CREATE):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Role '{current_user.role.value}' does not possess required permission 'assignment:create'.",
+            detail=f"Role '{role_val}' does not possess required permission 'assignment:create'.",
         )
 
     rubric_dict = dict(payload.rubric or {})
@@ -3696,13 +3841,25 @@ async def list_assignments(
 )
 async def get_assignment_submissions(
     assignment_id: UUID,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> List[SubmissionDashboardItem]:
+    asgn = (await db.execute(select(Assignment).where(Assignment.id == assignment_id))).scalar_one_or_none()
+    if not asgn:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assignment not found.")
+    _assert_same_org(asgn.organisation_id, current_user)
+    if asgn.classroom_id:
+        await _require_classroom_owner(db, asgn.classroom_id, current_user, detail="Only the classroom owner can view assignment submissions.")
+    elif not _is_instructor_user(current_user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only instructors can view assignment submissions.")
+
     stmt = (
         select(Submission, User)
         .join(User, Submission.learner_id == User.id)
-        .where(Submission.assignment_id == assignment_id)
+        .where(
+            Submission.assignment_id == assignment_id,
+            Submission.organisation_id == asgn.organisation_id,
+        )
     )
     res = await db.execute(stmt)
     items: List[SubmissionDashboardItem] = []
@@ -3735,13 +3892,25 @@ async def get_assignment_submissions(
 )
 async def export_grades_csv(
     assignment_id: UUID,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> PlainTextResponse:
+    asgn = (await db.execute(select(Assignment).where(Assignment.id == assignment_id))).scalar_one_or_none()
+    if not asgn:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assignment not found.")
+    _assert_same_org(asgn.organisation_id, current_user)
+    if asgn.classroom_id:
+        await _require_classroom_owner(db, asgn.classroom_id, current_user, detail="Only the classroom owner can export grades.")
+    elif not _is_instructor_user(current_user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only instructors can export grades.")
+
     stmt = (
         select(Submission, User)
         .join(User, Submission.learner_id == User.id)
-        .where(Submission.assignment_id == assignment_id)
+        .where(
+            Submission.assignment_id == assignment_id,
+            Submission.organisation_id == asgn.organisation_id,
+        )
     )
     res = await db.execute(stmt)
 
@@ -3752,12 +3921,12 @@ async def export_grades_csv(
     for sub, usr in res.all():
         meta = sub.metrics_summary or {}
         writer.writerow([
-            usr.full_name or usr.email.split("@")[0],
-            usr.email,
-            sub.status.value,
-            f"{sub.grade_score:.1f}" if sub.grade_score is not None else "N/A",
-            sub.submitted_at.isoformat() if sub.submitted_at else "N/A",
-            meta.get("code_sha256", "N/A"),
+            _neutralize_cell(usr.full_name or usr.email.split("@")[0]),
+            _neutralize_cell(usr.email),
+            _neutralize_cell(sub.status.value),
+            _neutralize_cell(f"{sub.grade_score:.1f}" if sub.grade_score is not None else "N/A"),
+            _neutralize_cell(sub.submitted_at.isoformat() if sub.submitted_at else "N/A"),
+            _neutralize_cell(meta.get("code_sha256", "N/A")),
             "YES" if sub.reproducibility_verified else "NO",
         ])
 
@@ -3775,7 +3944,7 @@ async def export_grades_csv(
 )
 async def audit_submission_reproducibility(
     submission_id: UUID,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> ReproduceAuditResponse:
     check_user_permission(current_user, Permission.SUBMISSION_EVALUATE)
@@ -3784,6 +3953,11 @@ async def audit_submission_reproducibility(
     sub = res.scalar_one_or_none()
     if not sub:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Submission not found.")
+    _assert_same_org(sub.organisation_id, current_user)
+    if sub.assignment_id:
+        asgn = (await db.execute(select(Assignment).where(Assignment.id == sub.assignment_id))).scalar_one_or_none()
+        if asgn and asgn.classroom_id:
+            await _require_classroom_owner(db, asgn.classroom_id, current_user, detail="Only the classroom owner can audit submissions.")
 
     original_score = sub.grade_score or 85.0
     code = sub.code_draft or ""
@@ -3793,7 +3967,13 @@ async def audit_submission_reproducibility(
     if code:
         from app.services.code_execution_service import start_execution
         try:
-            exec_rec = await start_execution(code=code, filename="reproduce_audit.py", prefer_celery=False)
+            exec_rec = await start_execution(
+                code=code,
+                filename="reproduce_audit.py",
+                prefer_celery=False,
+                owner_id=str(current_user.id),
+                organisation_id=str(current_user.organisation_id),
+            )
             waited = 0.0
             while exec_rec.status in ("queued", "running") and waited < 20.0:
                 await asyncio.sleep(0.2)
@@ -3828,7 +4008,7 @@ async def audit_submission_reproducibility(
 async def grade_submission(
     submission_id: UUID,
     payload: ManualGradeRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
     check_user_permission(current_user, Permission.SUBMISSION_EVALUATE)
@@ -3837,6 +4017,11 @@ async def grade_submission(
     sub = res.scalar_one_or_none()
     if not sub:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Submission not found.")
+    _assert_same_org(sub.organisation_id, current_user)
+    if sub.assignment_id:
+        asgn = (await db.execute(select(Assignment).where(Assignment.id == sub.assignment_id))).scalar_one_or_none()
+        if asgn and asgn.classroom_id:
+            await _require_classroom_owner(db, asgn.classroom_id, current_user, detail="Only the classroom owner can grade submissions.")
 
     sub.grade_score = payload.score
     sub.status = SubmissionStatus.evaluated
@@ -3862,9 +4047,14 @@ async def grade_submission(
     "/templates",
     summary="List reusable assignment templates (B3)",
 )
-async def list_templates() -> List[Dict[str, Any]]:
+async def list_templates(current_user: CurrentUser) -> List[Dict[str, Any]]:
+    caller_org = str(current_user.organisation_id)
+    is_plat = _is_platform_admin(current_user)
     templates = []
     for ex in CURATED_LAB_EXAMS.values():
+        ex_org = ex.get("organisation_id")
+        if ex_org and not is_plat and str(ex_org) != caller_org:
+            continue
         templates.append({
             "template_id": ex["id"],
             "title": ex["title"],
@@ -3878,7 +4068,9 @@ async def list_templates() -> List[Dict[str, Any]]:
             "rubric": ex["rubric"],
             "copilot_policy": ex.get("copilot_policy", "full"),
         })
-    templates.extend(_ASSIGNMENT_TEMPLATES.values())
+    for tpl in _ASSIGNMENT_TEMPLATES.values():
+        if is_plat or str(tpl.get("organisation_id", "")) == caller_org:
+            templates.append(tpl)
     return templates
 
 
@@ -3888,13 +4080,15 @@ async def list_templates() -> List[Dict[str, Any]]:
 )
 async def save_template(
     payload: AssignmentTemplateCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_user),
 ) -> Dict[str, Any]:
+    check_user_permission(current_user, Permission.ASSIGNMENT_CREATE)
     tid = f"tpl-{uuid.uuid4().hex[:8]}"
     tpl_data = {
         "template_id": tid,
         **payload.model_dump(),
         "created_by": str(current_user.id),
+        "organisation_id": str(current_user.organisation_id),
     }
     _ASSIGNMENT_TEMPLATES[tid] = tpl_data
     return {"message": "Assignment template saved successfully.", "template": tpl_data}

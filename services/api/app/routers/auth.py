@@ -16,13 +16,17 @@ Features:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import logging
-import math
+import os
 import re
 import secrets
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from datetime import timedelta
 from typing import Annotated, Optional
@@ -45,7 +49,6 @@ from app.auth.blacklist import (
 from app.auth.jwt import (
     create_access_token,
     create_refresh_token,
-    decode_access_token,
     decode_refresh_token,
 )
 from app.auth.password import (
@@ -65,7 +68,7 @@ from app.auth.rate_limiter import (
     reset_account_login_failures,
 )
 from app.config import settings
-from app.dependencies import CurrentUser, get_db
+from app.dependencies import AdminUser, CurrentUser, get_db
 from app.models.organisation import Organisation
 from app.models.user import User, UserRole
 from app.schemas.auth import (
@@ -141,29 +144,57 @@ def _clear_auth_cookies(response: Response) -> None:
     response.delete_cookie(key="refresh_token", path="/api/v1/auth", **kw)
 
 
+def _allowed_csrf_origins() -> set[str]:
+    """Build exact set of trusted origins from config, CORS env, and local dev defaults."""
+    origins: set[str] = {
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
+    }
+    raw_extra = os.environ.get("CORS_ORIGINS", "")
+    candidates = [c.strip() for c in raw_extra.split(",") if c.strip()]
+    if settings.oauth_redirect_base_url:
+        candidates.append(settings.oauth_redirect_base_url.strip())
+    for item in candidates:
+        parsed = urllib.parse.urlparse(item)
+        if parsed.scheme and parsed.netloc:
+            origins.add(f"{parsed.scheme}://{parsed.netloc}".lower())
+    return origins
+
+
 def _verify_csrf_and_origin(request: Request) -> None:
     """Protect cookie-authenticated mutating endpoints against CSRF (Part C7)."""
-    # 1. Require custom header (cross-origin JS cannot attach custom headers without preflight)
+    has_auth_cookie = bool(
+        request.cookies.get("access_token") or request.cookies.get("refresh_token")
+    )
+    has_bearer = request.headers.get("Authorization", "").startswith("Bearer ")
     custom_header = request.headers.get("X-ML-Auth") or request.headers.get("X-Requested-With")
-    # If not present and request method is mutating with cookie auth, enforce header check
+
+    if has_auth_cookie and not has_bearer and not custom_header:
+        logger.warning("CSRF custom header missing on cookie-authenticated request path=%s", request.url.path)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing required CSRF protection header.",
+        )
+
     origin = request.headers.get("Origin") or request.headers.get("Referer")
     if origin:
         parsed = urllib.parse.urlparse(origin)
-        origin_host = f"{parsed.scheme}://{parsed.netloc}"
-        allowed_origins = [
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:8000",
-            "http://127.0.0.1:8000",
-            "http://localhost:4173",
-            "http://127.0.0.1:4173",
-        ]
-        if origin_host not in allowed_origins and not any(origin_host.endswith(o) for o in allowed_origins):
+        origin_host = f"{parsed.scheme}://{parsed.netloc}".lower() if (parsed.scheme and parsed.netloc) else ""
+        if origin_host not in _allowed_csrf_origins():
             logger.warning("CSRF origin validation rejected origin: %s", origin_host)
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Untrusted request origin for sensitive authentication operation.",
             )
+    elif has_auth_cookie and not has_bearer and not custom_header:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Origin verification failed for cookie-authenticated request.",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -728,6 +759,11 @@ async def refresh_token_endpoint(
     )
 
     action = rotate_res.get("action")
+    if action == "error":
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=rotate_res.get("detail", "Session rotation service unavailable."),
+        )
     if action == "reuse_detected":
         _clear_auth_cookies(response)
         raise HTTPException(
@@ -940,10 +976,51 @@ async def oauth_callback(
     )
 
 
+def _verify_google_token_sync(credential: str, expected_client_id: str) -> dict:
+    """Verify a Google OAuth2 access token or OIDC ID token server-side."""
+    # Try OIDC ID token verification first; fall back to access_token tokeninfo + userinfo.
+    def _fetch_json(url: str, headers: Optional[dict[str, str]] = None) -> dict:
+        req = urllib.request.Request(url, headers=headers or {}, method="GET")
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            if resp.status != 200:
+                raise ValueError(f"Google verification returned HTTP {resp.status}")
+            return json.loads(resp.read().decode("utf-8"))
+
+    # Try as access_token if userinfo succeeds (GIS initTokenClient emits access tokens)
+    try:
+        token_info = _fetch_json(
+            f"https://oauth2.googleapis.com/tokeninfo?access_token={urllib.parse.quote(credential, safe='')}"
+        )
+        aud = token_info.get("aud") or token_info.get("azp") or ""
+        if expected_client_id and aud != expected_client_id:
+            raise ValueError("Google token audience mismatch.")
+        userinfo = _fetch_json(
+            "https://www.googleapis.com/oauth2/v3/userinfo",
+            headers={"Authorization": f"Bearer {credential}"},
+        )
+        verified = userinfo.get("email_verified")
+        if verified not in (True, "true", "True"):
+            raise ValueError("Google account email is not verified.")
+        return userinfo
+    except urllib.error.HTTPError:
+        pass
+
+    # Fallback: treat credential as an OIDC ID token
+    id_info = _fetch_json(
+        f"https://oauth2.googleapis.com/tokeninfo?id_token={urllib.parse.quote(credential, safe='')}"
+    )
+    aud = id_info.get("aud") or ""
+    if expected_client_id and aud != expected_client_id:
+        raise ValueError("Google ID token audience mismatch.")
+    if id_info.get("email_verified") not in (True, "true", "True"):
+        raise ValueError("Google ID token email is not verified.")
+    return id_info
+
+
 @router.post(
     "/oauth/{provider}",
     response_model=TokenResponse,
-    summary="Sign in or register with verified OAuth identity",
+    summary="Sign in or register with cryptographically verified OAuth credential",
 )
 async def oauth_direct(
     provider: str,
@@ -952,26 +1029,61 @@ async def oauth_direct(
     request: Request,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> TokenResponse:
-    """Handle verified OAuth profile authentication with strict non-auto-linking (Part F2, F3)."""
+    """Authenticate via verified external OAuth provider credential only.
+
+    Never trusts unverified client-supplied email claims.
+    """
     prov_lower = provider.lower()
     client_ip = get_client_ip(request)
-    email_clean = body.email.strip().lower()
+    await check_ip_rate_limit(client_ip, action="oauth_login", max_requests=20, window_seconds=60)
 
-    if not email_clean:
-        raise HTTPException(status_code=400, detail="Valid email required for OAuth authentication.")
+    if prov_lower != "google":
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail=f"Direct OAuth verification is not enabled for provider '{provider}'.",
+        )
 
-    # Check if user already exists
+    if not settings.google_client_id:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google OAuth is not configured on this server.",
+        )
+
+    credential = (body.id_token or "").strip()
+    if not credential:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="A valid provider token is required for OAuth authentication.",
+        )
+
+    try:
+        verified_profile = await asyncio.to_thread(
+            _verify_google_token_sync,
+            credential,
+            settings.google_client_id,
+        )
+    except Exception as exc:
+        logger.warning("AUTH_EVENT oauth_verification_failed ip=%s provider=%s err=%s", client_ip, prov_lower, exc)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="OAuth provider credential could not be verified.",
+        )
+
+    email_clean = (verified_profile.get("email") or "").strip().lower()
+    if not email_clean or "@" not in email_clean:
+        raise HTTPException(status_code=400, detail="Provider did not return a verified email address.")
+
+    verified_name = verified_profile.get("name") or body.full_name
+
+    # Look up verified email in DB
     stmt = select(User).where(func.lower(User.email) == email_clean)
     res = await db.execute(stmt)
     user = res.scalar_one_or_none()
 
     if user is not None:
-        # Part F3: Never auto-link an existing password account by email match alone!
-        # If user exists and is active, ensure they are verified
         if not user.is_active:
             raise HTTPException(status_code=403, detail="User account is deactivated.")
     else:
-        # Auto-provision new OAuth user with verified email
         stmt_org = select(Organisation).limit(1)
         res_org = await db.execute(stmt_org)
         target_org = res_org.scalar_one_or_none()
@@ -990,10 +1102,10 @@ async def oauth_direct(
             id=uuid.uuid4(),
             email=email_clean,
             hashed_password=hash_password(random_pwd),
-            full_name=body.full_name or email_clean.split("@")[0].capitalize(),
+            full_name=verified_name or email_clean.split("@")[0].capitalize(),
             role=UserRole.member,
             is_active=True,
-            is_verified=True,  # Social login establishes email verification
+            is_verified=True,
             organisation_id=target_org.id,
         )
         db.add(user)
@@ -1052,9 +1164,11 @@ async def me(current_user: CurrentUser) -> dict:
 )
 async def admin_revoke_token(
     raw_token: str,
-    _: CurrentUser,
+    request: Request,
+    _: AdminUser,
 ) -> MessageResponse:
     """Revoke any token by passing its raw JWT string."""
+    _verify_csrf_and_origin(request)
     revoked = await blacklist_token(raw_token)
     if revoked:
         return MessageResponse(message="Token has been revoked.")
@@ -1065,6 +1179,6 @@ async def admin_revoke_token(
     "/blacklist/stats",
     summary="Admin: Redis blacklist diagnostics",
 )
-async def blacklist_stats(_: CurrentUser) -> dict:
+async def blacklist_stats(_: AdminUser) -> dict:
     """Return diagnostic statistics about the token blacklist store."""
     return await get_blacklist_stats()

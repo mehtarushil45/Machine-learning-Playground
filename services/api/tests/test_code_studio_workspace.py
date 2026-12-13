@@ -1,11 +1,36 @@
 """Tests for Code Studio Server-side Workspace & Persistence (Phase 2)."""
 
+import types
+import uuid
 import pytest
 from fastapi.testclient import TestClient
 
+from app.dependencies import get_current_active_user
 from app.main import app
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _auth_workspace_user(tmp_path, monkeypatch):
+    """Authenticate workspace tests with an isolated user and temp workspace root."""
+    from app.services import workspace_filesystem_service as wfs
+
+    ws_root = str(tmp_path / "workspaces")
+    monkeypatch.setattr(wfs, "WORKSPACES_ROOT", ws_root)
+    test_user = types.SimpleNamespace(
+        id=uuid.uuid4(),
+        organisation_id=uuid.uuid4(),
+        email="workspace-test@example.com",
+        role="member",
+        is_active=True,
+        is_verified=True,
+    )
+    app.dependency_overrides[get_current_active_user] = lambda: test_user
+    try:
+        yield test_user
+    finally:
+        app.dependency_overrides.pop(get_current_active_user, None)
 
 
 def test_workspace_lifecycle_and_crud():
@@ -103,3 +128,15 @@ def test_workspace_security_guardrails():
         params={"filename": "data"},
     )
     assert resp.status_code == 403
+
+    # 5. Disallowed extension blocked
+    resp = client.post(
+        f"/api/v1/code-execution/workspaces/{project_id}/create-file",
+        json={"filename": "payload.exe", "content": "bad"},
+    )
+    assert resp.status_code == 400
+
+    # 6. Unauthenticated access rejected
+    app.dependency_overrides.pop(get_current_active_user, None)
+    unauth = client.get(f"/api/v1/code-execution/workspaces/{project_id}/files")
+    assert unauth.status_code == 401

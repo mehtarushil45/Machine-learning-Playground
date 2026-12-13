@@ -184,40 +184,15 @@ describe('LoginPage Component', () => {
     });
   });
 
-  it('opens Google Account Chooser modal, selects account, and submits password', async () => {
-    const handleSuccess = vi.fn();
-    mockLoginWithOAuth.mockResolvedValueOnce(undefined);
+  it('blocks fake OAuth chooser fallback and shows error when Google SDK is unavailable', async () => {
+    renderWithAuth(<LoginPage />);
 
-    renderWithAuth(<LoginPage onSuccess={handleSuccess} />);
-
-    // Click Google OAuth button
     const googleBtn = screen.getByRole('button', { name: /google/i });
     fireEvent.click(googleBtn);
 
-    // Assert Google modal opened
-    expect(screen.getByRole('dialog', { name: /sign in with google/i })).toBeInTheDocument();
-    expect(screen.getByText('Rushil Mehta')).toBeInTheDocument();
-    expect(screen.getByText('mehtarushil45@gmail.com')).toBeInTheDocument();
-
-    // Select account
-    fireEvent.click(screen.getByText('mehtarushil45@gmail.com'));
-
-    // Assert Step 2 (Password entry)
-    expect(screen.getByLabelText(/enter your password/i)).toBeInTheDocument();
-
-    // Enter password and submit
-    fireEvent.change(screen.getByLabelText(/enter your password/i), {
-      target: { value: 'MySecretGooglePassword123' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: /^next$/i }));
-
-    await waitFor(() => {
-      expect(mockLoginWithOAuth).toHaveBeenCalledWith('google', {
-        email: 'mehtarushil45@gmail.com',
-        full_name: 'Rushil Mehta',
-      });
-      expect(handleSuccess).toHaveBeenCalled();
-    });
+    expect(screen.queryByRole('dialog', { name: /sign in with google/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/google sign-in is not configured/i)).toBeInTheDocument();
+    expect(mockLoginWithOAuth).not.toHaveBeenCalled();
   });
 
   it('displays error message banner when login fails', async () => {

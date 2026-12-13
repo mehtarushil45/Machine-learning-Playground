@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
-from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import JSONResponse
+from typing import Optional
+from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 
-from app.dependencies import CurrentUser
+from app.core.security import extract_role_value
+from app.dependencies import _ADMIN_ROLES, CurrentUser, get_websocket_user
 from app.schemas.notification import MarkReadResponse, NotificationListResponse, NotificationSchema
 from app.websocket.notification_manager import (
-    _NOTIFICATIONS_STORE,
     create_notification,
     get_user_notifications,
     notification_manager,
@@ -69,29 +67,45 @@ async def mark_all_notifications_read(current_user: CurrentUser) -> MarkReadResp
 
 @router.post("/send-demo", summary="Trigger a demo notification")
 async def trigger_demo_notification(
+    current_user: CurrentUser,
     title: str = Query("Job Completed", description="Notification title"),
     message: str = Query("RandomForest model training completed with 94.2% accuracy.", description="Message body"),
     type_val: str = Query("success", description="info, success, warning, error"),
-    user_id: str = Query("demo-user", description="Target user ID"),
+    user_id: Optional[str] = Query(None, description="Target user ID (admin only)"),
 ) -> dict:
-    """Send a demo real-time notification via WebSocket."""
+    """Send a real-time notification via WebSocket to the authenticated user."""
+    allowed_types = {"info", "success", "warning", "error"}
+    safe_type = type_val if type_val in allowed_types else "info"
+    target_user_id = str(current_user.id)
+
+    if user_id and user_id != target_user_id:
+        if extract_role_value(current_user.role) not in _ADMIN_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot dispatch notifications to another user.",
+            )
+        target_user_id = user_id
+
     notif = create_notification(
-        user_id=user_id,
-        title=title,
-        message=message,
-        type_val=type_val,
+        user_id=target_user_id,
+        title=title[:140],
+        message=message[:1000],
+        type_val=safe_type,
         link="/models/training",
     )
-    await notification_manager.send_personal_notification(user_id, notif)
+    await notification_manager.send_personal_notification(target_user_id, notif)
     return {"message": "Notification dispatched", "notification": notif}
 
 
 @router.websocket("/ws")
-async def notifications_websocket(
-    websocket: WebSocket,
-    user_id: str = Query("default-user", description="User ID for WS session"),
-):
-    """WebSocket endpoint for real-time notification streaming."""
+async def notifications_websocket(websocket: WebSocket):
+    """Authenticated WebSocket endpoint for real-time notification streaming."""
+    user = await get_websocket_user(websocket)
+    if user is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    user_id = str(user.id)
     await notification_manager.connect(websocket, user_id)
     try:
         # Send initial ping/connection confirmation frame

@@ -13,11 +13,14 @@ Verifies:
 import asyncio
 import os
 import tempfile
+from types import SimpleNamespace
+import uuid
 import pytest
 import pandas as pd
 import numpy as np
 
 from app.database import AsyncSessionLocal, engine
+from app.models.user import UserRole
 from app.services.code_execution_service import start_execution, get_execution
 from app.routers.classrooms import (
     CURATED_LAB_EXAMS,
@@ -48,7 +51,16 @@ def dispose_db():
 @pytest.mark.asyncio
 async def test_university_lab_exam_singleton_lifecycle():
     """Verify entire university lab exam workflow with in-place deployment guarantee."""
-    
+    fake_student = SimpleNamespace(
+        id=uuid.uuid4(),
+        organisation_id=uuid.uuid4(),
+        role=UserRole.learner,
+        full_name="Lab Test Student",
+        email="lab.student@example.com",
+        is_active=True,
+        is_verified=True,
+    )
+
     # 1. Verify Lab Exams Listing for uploaded dataset
     uploads_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "uploads"))
     os.makedirs(uploads_dir, exist_ok=True)
@@ -61,10 +73,10 @@ async def test_university_lab_exam_singleton_lifecycle():
     })
     df_test.to_csv(test_csv, index=False)
 
-    exams = await list_lab_exams(dataset_id="test_churn_exam.csv")
+    exams = await list_lab_exams(current_user=fake_student, dataset_id="test_churn_exam.csv")
     assert len(exams) >= 1
     exam_id = exams[0].id
-    exam = await get_lab_exam(exam_id, dataset_id="test_churn_exam.csv")
+    exam = await get_lab_exam(exam_id, current_user=fake_student, dataset_id="test_churn_exam.csv")
     assert exam.id == exam_id
     assert "churn" in exam.target_column
     assert exam.starter_code == ""
@@ -110,7 +122,13 @@ joblib.dump(pipeline, 'trained_model_pipeline.joblib')
 print("[Student Script] Trained and exported model v1 successfully.")
 """
 
-    rec1 = await start_execution(code=student_code_v1, filename="student_exam_v1.py", prefer_celery=False)
+    rec1 = await start_execution(
+        code=student_code_v1,
+        filename="student_exam_v1.py",
+        prefer_celery=False,
+        owner_id=str(fake_student.id),
+        organisation_id=str(fake_student.organisation_id),
+    )
     assert rec1.exec_id is not None
 
     model_id_v1 = None
@@ -133,7 +151,7 @@ print("[Student Script] Trained and exported model v1 successfully.")
                 code=student_code_v1,
                 name="Student Lab Model",
             ),
-            current_user=None,
+            current_user=fake_student,
             db=db,
         )
         assert deploy_res_1.deployment_id is not None
@@ -180,7 +198,13 @@ joblib.dump(pipeline, 'trained_model_pipeline.joblib')
 print("[Student Script] Trained and exported model v2 with updated hyperparameters.")
 """
 
-    rec2 = await start_execution(code=student_code_v2, filename="student_exam_v2.py", prefer_celery=False)
+    rec2 = await start_execution(
+        code=student_code_v2,
+        filename="student_exam_v2.py",
+        prefer_celery=False,
+        owner_id=str(fake_student.id),
+        organisation_id=str(fake_student.organisation_id),
+    )
     model_id_v2 = None
     for _ in range(30):
         await asyncio.sleep(1)
@@ -202,7 +226,7 @@ print("[Student Script] Trained and exported model v2 with updated hyperparamete
                 model_id=model_id_v2,
                 code=student_code_v2,
             ),
-            current_user=None,
+            current_user=fake_student,
             db=db,
         )
 
@@ -222,7 +246,7 @@ print("[Student Script] Trained and exported model v2 with updated hyperparamete
                 "deployment_id": first_deployment_id,
                 "inputs": deploy_res_2.sample_inputs,
             },
-            current_user=None,
+            current_user=fake_student,
             db=db,
         )
         assert pred_res["status"] == "SUCCESS"
@@ -234,8 +258,8 @@ print("[Student Script] Trained and exported model v2 with updated hyperparamete
     async with AsyncSessionLocal() as db:
         eval_res = await evaluate_lab_model(
             exam_id=exam_id,
+            current_user=fake_student,
             payload=LabEvaluateRequest(deployment_id=first_deployment_id),
-            current_user=None,
             db=db,
         )
         assert eval_res.score > 0
@@ -248,11 +272,11 @@ print("[Student Script] Trained and exported model v2 with updated hyperparamete
     async with AsyncSessionLocal() as db:
         sub_res = await submit_lab_exam(
             exam_id=exam_id,
+            current_user=fake_student,
             payload=LabSubmitRequest(
                 code=student_code_v2,
                 deployment_id=first_deployment_id,
             ),
-            current_user=None,
             db=db,
         )
         assert sub_res.status == "SUBMITTED"

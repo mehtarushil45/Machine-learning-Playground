@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import List
 
 from app.admin._storage import NOTIFICATIONS_DIR, atomic_write, ensure_dir, get_lock
+from app.core.security import resolve_safe_path, validate_safe_id
 from app.schemas.admin import NotificationCreate, NotificationResponse
 
 
@@ -76,7 +77,8 @@ def get_all_notifications() -> List[NotificationResponse]:
 def dismiss_notification(notif_id: str) -> bool:
     """Mark a notification as inactive (dismissed)."""
     ensure_dir(NOTIFICATIONS_DIR)
-    path = os.path.join(NOTIFICATIONS_DIR, f"{notif_id}.json")
+    safe_id = validate_safe_id(notif_id, "notification_id", raise_http=False)
+    path = str(resolve_safe_path(NOTIFICATIONS_DIR, f"{safe_id}.json", raise_http=False))
     lock = get_lock("notifications")
     with lock:
         if not os.path.exists(path):

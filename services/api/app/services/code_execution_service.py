@@ -26,6 +26,8 @@ import logging
 import re
 import shutil
 
+from app.core.security import resolve_safe_path, validate_safe_id
+
 logger = logging.getLogger("apex_ml.code_execution")
 
 _DEFAULT_TIMEOUT_SECONDS = 90
@@ -55,8 +57,92 @@ def is_redis_available(host: Optional[str] = None, port: Optional[int] = None, t
 _ALLOWED_ENV_VARS: frozenset[str] = frozenset({
     "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "HOME", "USER",
     "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
-    "APPDATA", "LOCALAPPDATA", "USERPROFILE", "PYTHONPATH",
+    "APPDATA", "LOCALAPPDATA", "USERPROFILE",
 })
+
+
+_ARTIFACT_INTROSPECT_SCRIPT = """
+import json, sys, joblib
+pipe = joblib.load(sys.argv[1])
+algo_name = "Code Studio Pipeline"
+feat_cols, cat_cols, num_cols = [], [], []
+is_cls = False
+if hasattr(pipe, "named_steps"):
+    for step_key in ("estimator", "classifier", "regressor", "model", "clf", "rf"):
+        if step_key in pipe.named_steps:
+            step_obj = pipe.named_steps[step_key]
+            algo_name = type(step_obj).__name__
+            is_cls = hasattr(step_obj, "classes_") or "classifier" in algo_name.lower() or "svc" in algo_name.lower()
+            break
+    else:
+        if getattr(pipe, "steps", None):
+            last_step = pipe.steps[-1][1]
+            algo_name = type(last_step).__name__
+            is_cls = hasattr(last_step, "classes_") or "classifier" in algo_name.lower()
+    if "preprocessor" in pipe.named_steps:
+        prep = pipe.named_steps["preprocessor"]
+        trans_list = getattr(prep, "transformers_", None) or getattr(prep, "transformers", None)
+        if trans_list:
+            for tname, _, cols in trans_list:
+                if isinstance(cols, (list, tuple, set)):
+                    c_list = [str(c) for c in cols]
+                    feat_cols.extend(c_list)
+                    tl = str(tname).lower()
+                    if tname in ("categorical", "cat", "boolean") or "cat" in tl:
+                        cat_cols.extend(c_list)
+                    elif tname in ("numeric", "num") or "num" in tl:
+                        num_cols.extend(c_list)
+else:
+    algo_name = type(pipe).__name__
+    is_cls = hasattr(pipe, "classes_") or "classifier" in algo_name.lower() or "forest" in algo_name.lower() or "svc" in algo_name.lower()
+if not feat_cols:
+    if hasattr(pipe, "feature_names_in_"):
+        feat_cols = [str(c) for c in pipe.feature_names_in_]
+    elif hasattr(pipe, "named_steps"):
+        for s_obj in pipe.named_steps.values():
+            if hasattr(s_obj, "feature_names_in_"):
+                feat_cols = [str(c) for c in s_obj.feature_names_in_]
+                break
+    elif getattr(pipe, "steps", None):
+        for _, s_obj in pipe.steps:
+            if hasattr(s_obj, "feature_names_in_"):
+                feat_cols = [str(c) for c in s_obj.feature_names_in_]
+                break
+print(json.dumps({
+    "algo_name": algo_name,
+    "is_cls": bool(is_cls),
+    "feature_columns": feat_cols,
+    "categorical_columns": cat_cols,
+    "numeric_columns": num_cols,
+}))
+""".strip()
+
+
+async def _introspect_artifact_in_sandbox(art_src: str, sandbox: str, env: Dict[str, str]) -> Dict[str, Any]:
+    """Introspect trained artifact in a short-lived child subprocess instead of unpickling inside the API process."""
+    default: Dict[str, Any] = {
+        "algo_name": "Code Studio Pipeline",
+        "is_cls": False,
+        "feature_columns": [],
+        "categorical_columns": [],
+        "numeric_columns": [],
+    }
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", _ARTIFACT_INTROSPECT_SCRIPT, art_src,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=sandbox,
+            env=env,
+        )
+        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=10.0)
+        if proc.returncode == 0 and out_b:
+            parsed = json.loads(out_b.decode("utf-8", errors="replace").strip().splitlines()[-1])
+            if isinstance(parsed, dict):
+                default.update(parsed)
+    except Exception:
+        pass
+    return default
 
 
 @dataclass
@@ -82,6 +168,8 @@ class ExecutionRecord:
     memory_limit_mb:     int               = 512
     is_truncated:        bool              = False
     raw_output:          str               = ""
+    owner_id:            Optional[str]     = None
+    organisation_id:     Optional[str]     = None
     extra_env:           Dict[str, str]    = field(default_factory=dict)
     _queue:              "asyncio.Queue[Optional[str]]" = field(default_factory=asyncio.Queue)
     _process:            Optional[asyncio.subprocess.Process] = None
@@ -248,9 +336,12 @@ async def start_execution(
     memory_limit_mb: int = 512,
     extra_env: Optional[Dict[str, str]] = None,
     prefer_celery: Optional[bool] = None,
+    owner_id: Optional[str] = None,
+    organisation_id: Optional[str] = None,
 ) -> ExecutionRecord:
     exec_id = str(uuid.uuid4())
     proj_key = project_id or "default_project"
+    safe_filename = validate_safe_id(filename, label="filename", raise_http=False)
 
     active_id = _ACTIVE_PROJECT_RUNS.get(proj_key)
     if active_id:
@@ -268,10 +359,12 @@ async def start_execution(
         status="queued",
         code=code,
         dataset_id=dataset_id,
-        filename=filename,
+        filename=safe_filename,
         project_id=proj_key,
         timeout=timeout,
         memory_limit_mb=memory_limit_mb,
+        owner_id=owner_id,
+        organisation_id=organisation_id,
         extra_env=extra_env or {},
     )
     _EXECUTIONS[exec_id] = rec
@@ -321,13 +414,27 @@ async def _run_execution(
     timeout: int,
     extra_env: Dict[str, str],
 ) -> None:
+    from app.config import settings
+
+    if (
+        getattr(settings, "app_env", "development").strip().lower() in {"production", "prod", "staging"}
+        and os.environ.get("ALLOW_LOCAL_CODE_EXECUTION", "").strip().lower() not in ("1", "true", "yes")
+    ):
+        rec.status = "failed"
+        rec.error = "Local API-process code execution is disabled in strict environments; Celery worker sandbox required."
+        rec.finished_at = time.monotonic()
+        await rec._queue.put(f"[ERROR] {rec.error}")
+        await rec._queue.put(None)
+        _finish_project_execution(rec.project_id or "default_project", rec.exec_id)
+        return
+
     sandbox = tempfile.mkdtemp(prefix="mlpg_exec_")
     rec._sandbox = sandbox
     rec.status = "running"
     rec.started_at = time.monotonic()
 
-    code_path = os.path.join(sandbox, rec.filename)
     try:
+        code_path = str(resolve_safe_path(sandbox, rec.filename, raise_http=False))
         with open(code_path, "w", encoding="utf-8") as f:
             f.write(rec.code)
     except Exception as exc:
@@ -336,6 +443,8 @@ async def _run_execution(
         rec.finished_at = time.monotonic()
         await rec._queue.put(f"[ERROR] {rec.error}")
         await rec._queue.put(None)
+        shutil.rmtree(sandbox, ignore_errors=True)
+        _finish_project_execution(rec.project_id or "default_project", rec.exec_id)
         return
 
     # Stage workspace files and folders into execution sandbox
@@ -358,22 +467,21 @@ async def _run_execution(
     os.makedirs(os.path.join(sandbox, "outputs"), exist_ok=True)
 
     # Stage dataset CSV into execution sandbox so pd.read_csv resolves correctly
+    primary_csv: Optional[str] = None
     try:
         from services.worker.core.dataset_loader import find_dataset_path
 
         csv_refs = re.findall(r'[\'"]([^\'"]+\.(?:csv|parquet|pq))[\'"]', rec.code)
         staged_files: set[str] = set()
-        primary_csv: Optional[str] = None
 
         if rec.dataset_id:
             try:
                 primary_csv = find_dataset_path(rec.dataset_id)
                 if primary_csv and os.path.isfile(primary_csv):
                     bname = os.path.basename(primary_csv)
-                    shutil.copy2(primary_csv, os.path.join(sandbox, bname))
+                    shutil.copy2(primary_csv, resolve_safe_path(sandbox, bname, raise_http=False))
                     staged_files.add(bname)
-                    # Also stage as canonical dataset.csv
-                    shutil.copy2(primary_csv, os.path.join(sandbox, "dataset.csv"))
+                    shutil.copy2(primary_csv, resolve_safe_path(sandbox, "dataset.csv", raise_http=False))
                     staged_files.add("dataset.csv")
             except Exception as d_exc:
                 logger.debug("Dataset path lookup failed for %s: %s", rec.dataset_id, d_exc)
@@ -381,16 +489,19 @@ async def _run_execution(
         # Inspect Python source for any referenced dataset filenames (e.g. pd.read_csv('housing.csv'))
         for ref in csv_refs:
             ref_base = os.path.basename(ref)
-            if ref_base in staged_files and os.path.exists(os.path.join(sandbox, ref_base)):
+            if not ref_base or ref_base in staged_files:
                 continue
             try:
+                ref_dest = resolve_safe_path(sandbox, ref_base, raise_http=False)
+                if ref_dest.exists():
+                    continue
                 found_ref = find_dataset_path(ref_base)
                 if found_ref and os.path.isfile(found_ref):
-                    shutil.copy2(found_ref, os.path.join(sandbox, ref_base))
+                    shutil.copy2(found_ref, ref_dest)
                     staged_files.add(ref_base)
                     if not primary_csv:
                         primary_csv = found_ref
-                        shutil.copy2(found_ref, os.path.join(sandbox, "dataset.csv"))
+                        shutil.copy2(found_ref, resolve_safe_path(sandbox, "dataset.csv", raise_http=False))
                         staged_files.add("dataset.csv")
             except Exception as ref_exc:
                 logger.debug("Could not resolve referenced dataset %s: %s", ref_base, ref_exc)
@@ -399,16 +510,18 @@ async def _run_execution(
         if primary_csv and os.path.isfile(primary_csv):
             for ref in csv_refs:
                 ref_base = os.path.basename(ref)
-                dest = os.path.join(sandbox, ref_base)
-                if not os.path.exists(dest):
+                if not ref_base:
+                    continue
+                dest = resolve_safe_path(sandbox, ref_base, raise_http=False)
+                if not dest.exists():
                     shutil.copy2(primary_csv, dest)
                     staged_files.add(ref_base)
     except Exception as stage_exc:
         logger.warning("Error staging dataset files into execution sandbox: %s", stage_exc)
 
-    # Ensure canonical dataset.csv exists in the sandbox (synthesize if not present)
+    # Synthesize demo dataset.csv ONLY when no real dataset was mounted into the sandbox
     dest_canonical = os.path.join(sandbox, "dataset.csv")
-    if not os.path.exists(dest_canonical):
+    if not os.path.exists(dest_canonical) and primary_csv is None:
         try:
             import numpy as np
             import pandas as pd
@@ -425,7 +538,6 @@ async def _run_execution(
                 "category": np.random.choice(["A", "B", "C"], size=n_samples),
                 "target": np.random.choice([0, 1], size=n_samples),
             })
-            # Ensure target column names parsed from code exist in synthetic dataset
             code_targets = re.findall(r'(?:target_col|target)\s*=\s*[\'"]([^\'"]+)[\'"]', rec.code)
             for t_col in code_targets:
                 col_name = str(t_col)
@@ -437,29 +549,13 @@ async def _run_execution(
             demo_df.to_csv(dest_canonical, index=False)
             csv_refs = re.findall(r'[\'"]([^\'"]+\.csv)[\'"]', rec.code)
             for ref in csv_refs:
-                ref_dest = os.path.join(sandbox, os.path.basename(ref))
-                if not os.path.exists(ref_dest):
-                    demo_df.to_csv(ref_dest, index=False)
+                ref_base = os.path.basename(ref)
+                if ref_base:
+                    ref_dest = resolve_safe_path(sandbox, ref_base, raise_http=False)
+                    if not ref_dest.exists():
+                        demo_df.to_csv(ref_dest, index=False)
         except Exception as syn_exc:
             logger.debug("Local synthetic dataset generation failed: %s", syn_exc)
-    else:
-        try:
-            import pandas as pd
-            df_chk = pd.read_csv(dest_canonical)
-            code_targets = re.findall(r'(?:target_col|target)\s*=\s*[\'"]([^\'"]+)[\'"]', rec.code)
-            for t_col in code_targets:
-                if t_col not in df_chk.columns:
-                    import numpy as np
-                    df_chk[t_col] = list(np.random.choice([0, 1], size=len(df_chk)))
-            if "target" not in df_chk.columns and "'target'" in rec.code:
-                import numpy as np
-                df_chk["target"] = list(np.random.choice([0, 1], size=len(df_chk)))
-            if "loan_status" in rec.code and "loan_status" not in df_chk.columns:
-                import numpy as np
-                df_chk["loan_status"] = list(np.random.choice([0, 1], size=len(df_chk)))
-            df_chk.to_csv(dest_canonical, index=False)
-        except Exception:
-            pass
 
     # Clean, isolated execution environment: strict allowlist of harmless variables only
     env = {
@@ -467,7 +563,7 @@ async def _run_execution(
         if k in _ALLOWED_ENV_VARS or k.upper() in _ALLOWED_ENV_VARS
     }
     env.update(extra_env)
-    env["PYTHONPATH"] = sandbox + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = sandbox
     env["PYTHONUNBUFFERED"] = "1"
     env["MLPG_SANDBOX"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -531,77 +627,27 @@ async def _run_execution(
             rec.error = f"Out of memory: execution exceeded limit of {rec.memory_limit_mb}MB."
             await rec._queue.put(f"[ML Playground] OUT OF MEMORY: Exceeded {rec.memory_limit_mb}MB limit.")
         elif proc.returncode == 0:
-            rec.status = "completed"
             rec.artifacts = _detect_artifacts(sandbox)
-            await rec._queue.put("[ML Playground] Completed (exit 0).")
             if rec.artifacts:
                 await rec._queue.put(f"[ML Playground] Artifacts: {', '.join(rec.artifacts)}")
                 for art in rec.artifacts:
                     if art.endswith(".joblib") or art.endswith(".pkl"):
                         try:
                             from app.ml.model_registry import register_model, _REGISTRY_ROOT
-                            art_src = os.path.join(sandbox, art)
+                            art_src = str(resolve_safe_path(sandbox, Path(art).name, raise_http=False))
                             model_id = f"model-exec-{rec.exec_id[:8]}"
                             dest_dir = os.path.join(_REGISTRY_ROOT, model_id)
                             os.makedirs(dest_dir, exist_ok=True)
                             dest_model_path = os.path.join(dest_dir, "model.joblib")
                             shutil.copy2(art_src, dest_model_path)
 
-                            # Introspect trained pipeline or estimator
-                            algo_name = "Code Studio Pipeline"
-                            feat_cols: List[str] = []
-                            cat_cols: List[str] = []
-                            num_cols: List[str] = []
-                            is_cls = False
-                            try:
-                                import joblib
-                                pipe = joblib.load(art_src)
-
-                                # 1. Extract algorithm name & estimator
-                                if hasattr(pipe, "named_steps"):
-                                    for step_key in ("estimator", "classifier", "regressor", "model", "clf", "rf"):
-                                        if step_key in pipe.named_steps:
-                                            step_obj = pipe.named_steps[step_key]
-                                            algo_name = type(step_obj).__name__
-                                            is_cls = hasattr(step_obj, "classes_") or "classifier" in algo_name.lower() or "svc" in algo_name.lower()
-                                            break
-                                    else:
-                                        if hasattr(pipe, "steps") and pipe.steps:
-                                            last_step = pipe.steps[-1][1]
-                                            algo_name = type(last_step).__name__
-                                            is_cls = hasattr(last_step, "classes_") or "classifier" in algo_name.lower()
-                                    if "preprocessor" in pipe.named_steps:
-                                        prep = pipe.named_steps["preprocessor"]
-                                        trans_list = getattr(prep, "transformers_", None) or getattr(prep, "transformers", None)
-                                        if trans_list:
-                                            for tname, _, cols in trans_list:
-                                                if isinstance(cols, (list, tuple, set)):
-                                                    c_list = [str(c) for c in cols]
-                                                    feat_cols.extend(c_list)
-                                                    if tname in ("categorical", "cat", "boolean") or "cat" in str(tname).lower():
-                                                        cat_cols.extend(c_list)
-                                                    elif tname in ("numeric", "num") or "num" in str(tname).lower():
-                                                        num_cols.extend(c_list)
-                                else:
-                                    algo_name = type(pipe).__name__
-                                    is_cls = hasattr(pipe, "classes_") or "classifier" in algo_name.lower() or "forest" in algo_name.lower() or "svc" in algo_name.lower()
-
-                                # 2. Extract feature columns from feature_names_in_ if not yet discovered
-                                if not feat_cols:
-                                    if hasattr(pipe, "feature_names_in_"):
-                                        feat_cols = [str(c) for c in pipe.feature_names_in_]
-                                    elif hasattr(pipe, "named_steps"):
-                                        for s_obj in pipe.named_steps.values():
-                                            if hasattr(s_obj, "feature_names_in_"):
-                                                feat_cols = [str(c) for c in s_obj.feature_names_in_]
-                                                break
-                                    elif hasattr(pipe, "steps"):
-                                        for _, s_obj in pipe.steps:
-                                            if hasattr(s_obj, "feature_names_in_"):
-                                                feat_cols = [str(c) for c in s_obj.feature_names_in_]
-                                                break
-                            except Exception:
-                                pass
+                            # Introspect trained pipeline/estimator inside child subprocess (never unpickle in API process)
+                            meta_info = await _introspect_artifact_in_sandbox(art_src, sandbox, env)
+                            algo_name = str(meta_info.get("algo_name") or "Code Studio Pipeline")
+                            feat_cols = list(meta_info.get("feature_columns") or [])
+                            cat_cols = list(meta_info.get("categorical_columns") or [])
+                            num_cols = list(meta_info.get("numeric_columns") or [])
+                            is_cls = bool(meta_info.get("is_cls", False))
 
                             detected_prob_type = "classification" if (
                                 is_cls or "classifier" in algo_name.lower() or "forest" in algo_name.lower()
@@ -625,7 +671,8 @@ async def _run_execution(
                                 },
                                 "target_column": "target",
                                 "status": "ACTIVE",
-                                "owner": "code-studio",
+                                "owner": rec.owner_id or "code-studio",
+                                "organisation_id": rec.organisation_id,
                                 "description": f"Model trained via Code Studio execution ({rec.filename})",
                             }
                             register_model(model_meta)
@@ -664,16 +711,20 @@ async def _run_execution(
                     sandbox_outputs = os.path.join(sandbox, "outputs")
                     if os.path.isdir(sandbox_outputs):
                         for f in os.listdir(sandbox_outputs):
-                            src_f = os.path.join(sandbox_outputs, f)
-                            if os.path.isfile(src_f):
-                                shutil.copy2(src_f, ws_outputs / f)
+                            src_f = resolve_safe_path(sandbox_outputs, f, raise_http=False)
+                            if src_f.is_file() and not src_f.is_symlink():
+                                dst_f = resolve_safe_path(ws_outputs, Path(f).name, raise_http=False)
+                                shutil.copy2(src_f, dst_f)
 
                     for art in (rec.artifacts or []):
-                        art_src = os.path.join(sandbox, art)
-                        if os.path.isfile(art_src):
-                            shutil.copy2(art_src, ws_outputs / art)
+                        art_src = resolve_safe_path(sandbox, Path(art).name, raise_http=False)
+                        if art_src.is_file() and not art_src.is_symlink():
+                            art_dst = resolve_safe_path(ws_outputs, Path(art).name, raise_http=False)
+                            shutil.copy2(art_src, art_dst)
                 except Exception as sync_back_err:
                     logger.debug("Artifact sync-back error: %s", sync_back_err)
+            rec.status = "completed"
+            await rec._queue.put("[ML Playground] Completed (exit 0).")
         else:
             rec.status = "failed"
             rec.error = rec.stderr or rec.stdout or f"Execution failed with exit code {proc.returncode}."
@@ -699,6 +750,7 @@ async def _run_execution(
         rec.finished_at = time.monotonic()
         rec.raw_output = rec.stdout + ("\n" + rec.stderr if rec.stderr else "")
         await rec._queue.put(None)
+        shutil.rmtree(sandbox, ignore_errors=True)
         _finish_project_execution(rec.project_id or "default_project", rec.exec_id)
 
 
@@ -942,9 +994,19 @@ def get_execution(exec_id: str) -> Optional[ExecutionRecord]:
     return rec
 
 
-def list_executions() -> List[Dict[str, Any]]:
+def list_executions(
+    *,
+    owner_id: Optional[str] = None,
+    organisation_id: Optional[str] = None,
+    include_org: bool = False,
+) -> List[Dict[str, Any]]:
     result = []
     for rec in _EXECUTIONS.values():
+        if owner_id is not None:
+            is_mine = rec.owner_id == owner_id
+            same_org = include_org and organisation_id is not None and rec.organisation_id == organisation_id
+            if not (is_mine or same_org):
+                continue
         duration = None
         if rec.started_at and rec.finished_at:
             duration = round(rec.finished_at - rec.started_at, 2)
@@ -958,4 +1020,5 @@ def list_executions() -> List[Dict[str, Any]]:
             "error": rec.error,
             "dataset_id": rec.dataset_id,
         })
-    return result
+    return result
+

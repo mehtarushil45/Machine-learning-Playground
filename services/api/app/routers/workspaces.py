@@ -8,14 +8,16 @@ member management, and resource listing.
 
 from __future__ import annotations
 
+import uuid
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_db
-from app.rbac import require_permission, WorkspaceContext
-from app.rbac.workspace_context import get_workspace_context
+from app.rbac import evaluate_permission, require_permission, WorkspaceContext
+from app.rbac.workspace_context import _resolve_workspace_role, get_workspace_context
 from app.schemas.workspace import (
     WorkspaceCreate,
     WorkspaceUpdate,
@@ -34,6 +36,59 @@ DBSession = Annotated[AsyncSession, Depends(get_db)]
 
 
 # ── Workspace CRUD ────────────────────────────────────────────────────────────
+
+
+async def _authorize_target_workspace(
+    db: AsyncSession,
+    ctx: WorkspaceContext,
+    workspace_id: str,
+    permission: Optional[str] = None,
+) -> None:
+    """Verify URL *workspace_id* belongs to caller's org and caller holds *permission* on THAT workspace."""
+    from app.models.workspace import Workspace
+
+    try:
+        ws_uuid = uuid.UUID(workspace_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid workspace ID.")
+
+    res = await db.execute(select(Workspace).where(Workspace.id == ws_uuid))
+    ws = res.scalar_one_or_none()
+    if ws is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found.")
+
+    if not ctx.is_platform_owner and str(ws.organisation_id) != ctx.organisation_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: workspace belongs to another organisation.",
+        )
+
+    if permission is None or ctx.is_platform_owner or ctx.is_org_admin:
+        return
+
+    if str(ws.id) == ctx.workspace_id:
+        if not evaluate_permission(ctx, permission):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Permission denied: '{permission}' required.",
+            )
+        return
+
+    target_role = await _resolve_workspace_role(ctx.user_id, str(ws.id), db)
+    target_ctx = WorkspaceContext(
+        user_id=ctx.user_id,
+        organisation_id=str(ws.organisation_id),
+        workspace_id=str(ws.id),
+        user_role=target_role,
+        is_platform_owner=ctx.is_platform_owner,
+        is_org_admin=ctx.is_org_admin,
+        user_suspended=ctx.user_suspended,
+    )
+    if not evaluate_permission(target_ctx, permission):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Permission denied on target workspace: '{permission}' required.",
+        )
 
 @router.post(
     "/",
@@ -112,6 +167,7 @@ async def get_workspace(
     ctx: WorkspaceContext = require_permission("workspace:read"),
 ) -> dict:
     """Return workspace details."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:read")
     from app.ml.workspace_manager import get_workspace as _get
 
     ws = await _get(db, workspace_id)
@@ -132,6 +188,7 @@ async def update_workspace(
     ctx: WorkspaceContext = require_permission("workspace:update"),
 ) -> dict:
     """Update workspace name, description, or visibility."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:update")
     from app.ml.workspace_manager import update_workspace as _update
 
     patch = {k: v for k, v in body.model_dump().items() if v is not None}
@@ -152,6 +209,7 @@ async def archive_workspace(
     ctx: WorkspaceContext = require_permission("workspace:delete"),
 ) -> dict:
     """Archive a workspace. Cannot archive the default workspace."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:delete")
     from app.ml.workspace_manager import archive_workspace as _archive
 
     try:
@@ -172,6 +230,7 @@ async def restore_workspace(
     ctx: WorkspaceContext = require_permission("org:manage"),
 ) -> dict:
     """Restore an ARCHIVED or SUSPENDED workspace to ACTIVE."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "org:manage")
     from app.ml.workspace_manager import restore_workspace as _restore
 
     try:
@@ -193,6 +252,7 @@ async def get_workspace_settings(
     ctx: WorkspaceContext = require_permission("workspace:read"),
 ) -> dict:
     """Return workspace configuration settings."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:read")
     from app.ml.workspace_manager import get_workspace_settings as _get_settings
 
     settings = await _get_settings(db, workspace_id)
@@ -213,6 +273,7 @@ async def update_workspace_settings(
     ctx: WorkspaceContext = require_permission("workspace:settings"),
 ) -> dict:
     """Update workspace configuration (deployment policy, quotas, monitoring defaults)."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:settings")
     from app.ml.workspace_manager import update_workspace_settings as _update_settings
     from app.ml.activity_feed import log_event_nonblocking, ActivityEventType
 
@@ -249,6 +310,7 @@ async def get_workspace_dashboard(
     ctx: WorkspaceContext = require_permission("workspace:read"),
 ) -> dict:
     """Return aggregated workspace dashboard with executive KPI scores."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:read")
     from app.ml.workspace_dashboard import get_dashboard
 
     return await get_dashboard(db, workspace_id, ctx.organisation_id)
@@ -270,6 +332,7 @@ async def get_workspace_activity(
     offset: int = Query(0, ge=0),
 ) -> list:
     """Return the activity feed for a workspace."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:read")
     from app.ml.activity_feed import get_activity_feed
 
     return get_activity_feed(
@@ -297,6 +360,7 @@ async def list_workspace_resources(
     offset: int = Query(0, ge=0),
 ) -> list:
     """List all resources owned by this workspace."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:read")
     from app.ml.resource_ownership import list_workspace_resources as _list
 
     return _list(workspace_id, resource_type=resource_type, limit=limit, offset=offset)
@@ -317,8 +381,24 @@ async def invite_member(
     ctx: WorkspaceContext = require_permission("workspace:manage_members"),
 ) -> dict:
     """Invite a user to the workspace. Creates an INVITED membership."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:manage_members")
+    from app.models.user import User
     from app.ml.workspace_manager import invite_member as _invite
     from app.ml.activity_feed import log_event_nonblocking, ActivityEventType
+
+    try:
+        invited_uuid = uuid.UUID(body.user_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid user_id.")
+    u_res = await db.execute(select(User).where(User.id == invited_uuid))
+    invited_user = u_res.scalar_one_or_none()
+    if invited_user is None or (
+        not ctx.is_platform_owner and str(invited_user.organisation_id) != ctx.organisation_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invited user not found in this organisation.",
+        )
 
     try:
         result = await _invite(db, workspace_id, body.user_id, body.role, ctx.user_id)
@@ -350,6 +430,7 @@ async def accept_invitation(
     ctx: WorkspaceContext = Depends(get_workspace_context),
 ) -> dict:
     """Accept a pending workspace invitation for the authenticated user."""
+    await _authorize_target_workspace(db, ctx, workspace_id)
     from app.ml.workspace_manager import accept_invitation as _accept
     from app.ml.activity_feed import log_event_nonblocking, ActivityEventType
 
@@ -385,6 +466,7 @@ async def list_members(
     offset: int = Query(0, ge=0),
 ) -> list:
     """List all members of the workspace."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:read")
     from app.ml.workspace_manager import list_members as _list
 
     return await _list(db, workspace_id, status_filter=status_filter, limit=limit, offset=offset)
@@ -402,6 +484,7 @@ async def get_member(
     ctx: WorkspaceContext = require_permission("workspace:read"),
 ) -> dict:
     """Return membership details for a specific user."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:read")
     from app.ml.workspace_manager import get_member as _get
 
     member = await _get(db, workspace_id, user_id)
@@ -423,6 +506,7 @@ async def update_member_role(
     ctx: WorkspaceContext = require_permission("workspace:manage_members"),
 ) -> dict:
     """Update the workspace role for a member."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:manage_members")
     from app.ml.workspace_manager import update_member_role as _update_role
 
     try:
@@ -444,6 +528,7 @@ async def suspend_member(
     ctx: WorkspaceContext = require_permission("workspace:manage_members"),
 ) -> dict:
     """Suspend a workspace member."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:manage_members")
     from app.ml.workspace_manager import suspend_member as _suspend
 
     try:
@@ -464,6 +549,7 @@ async def restore_member(
     ctx: WorkspaceContext = require_permission("workspace:manage_members"),
 ) -> dict:
     """Restore a suspended workspace member."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:manage_members")
     from app.ml.workspace_manager import restore_member as _restore
 
     try:
@@ -484,6 +570,7 @@ async def remove_member(
     ctx: WorkspaceContext = require_permission("workspace:manage_members"),
 ) -> dict:
     """Soft-remove a member from the workspace."""
+    await _authorize_target_workspace(db, ctx, workspace_id, "workspace:manage_members")
     from app.ml.workspace_manager import remove_member as _remove
     from app.ml.activity_feed import log_event_nonblocking, ActivityEventType
 

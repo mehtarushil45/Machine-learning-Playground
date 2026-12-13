@@ -31,7 +31,7 @@ export const ClassroomEntryView: React.FC<ClassroomEntryViewProps> = ({
   onShowToast,
 }) => {
   const authCtx = useContext(AuthContext);
-  const isAuthenticated = authCtx?.isAuthenticated ?? true;
+  const isAuthenticated = authCtx?.isAuthenticated ?? false;
 
   const [data, setData] = useState<MyClassroomsResponse>({
     owned: [],

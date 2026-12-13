@@ -130,7 +130,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
 
   // Role Detection: faculty, lab coordinator, admin can view Instructor Side
   const isFacultyRole = useMemo(() => {
-    if (!user?.role) return true; // Default to full capabilities for demo/review
+    if (!user?.role) return false;
     const r = user.role.toLowerCase();
     return ['faculty', 'org_admin', 'admin', 'platform_admin', 'platform_owner', 'lab_coordinator', 'reviewer'].includes(r);
   }, [user]);

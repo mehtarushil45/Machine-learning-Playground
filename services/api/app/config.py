@@ -14,7 +14,6 @@ Generate a strong secret key:
 from __future__ import annotations
 
 import os
-import re
 from typing import Any, ClassVar, FrozenSet
 
 from pydantic import SecretStr, field_validator, model_validator
@@ -183,6 +182,17 @@ class Settings(BaseSettings):
     # Used to conditionally enforce strict credential checks.
     # Set APP_ENV=production in your deployment environment.
     app_env: str = "development"
+
+    # ── Security & Revocation Policy ──────────────────────────────────────────
+    # When True, Redis errors during token blacklist/version checks fail closed.
+    blacklist_strict_mode: bool = False
+    # Comma-separated trusted reverse proxy IPs or CIDRs (e.g. "10.0.0.0/8,127.0.0.1").
+    trusted_proxies: str = ""
+
+    @property
+    def trusted_proxy_list(self) -> list[str]:
+        """Return normalized list of configured trusted proxy IP/CIDR strings."""
+        return [p.strip() for p in self.trusted_proxies.split(",") if p.strip()]
 
     # ── Cookie configuration ──────────────────────────────────────────────────
     # Controls how Set-Cookie is emitted for access and refresh tokens.

@@ -84,14 +84,39 @@ function parseMessageParts(text: string): MessagePart[] {
 }
 
 function FormattedText({ text }: { text: string }) {
-  const html = text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/\*\*(.*?)\*\*/g, '<strong style="color:#E2BD68;font-weight:600">$1</strong>')
-    .replace(/`([^`]+)`/g, '<code style="background:rgba(0,0,0,0.45);border:1px solid rgba(124,107,174,0.3);padding:1.5px 5px;border-radius:4px;color:#FDE047;font-family:Consolas,Monaco,monospace;font-size:11px">$1</code>');
-
-  return <span dangerouslySetInnerHTML={{ __html: html }} style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }} />;
+  const segments = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return (
+    <span style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+      {segments.map((seg, idx) => {
+        if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
+          return (
+            <strong key={idx} style={{ color: '#E2BD68', fontWeight: 600 }}>
+              {seg.slice(2, -2)}
+            </strong>
+          );
+        }
+        if (seg.startsWith('`') && seg.endsWith('`') && seg.length > 2) {
+          return (
+            <code
+              key={idx}
+              style={{
+                background: 'rgba(0,0,0,0.45)',
+                border: '1px solid rgba(124,107,174,0.3)',
+                padding: '1.5px 5px',
+                borderRadius: 4,
+                color: '#FDE047',
+                fontFamily: 'Consolas,Monaco,monospace',
+                fontSize: 11,
+              }}
+            >
+              {seg.slice(1, -1)}
+            </code>
+          );
+        }
+        return <React.Fragment key={idx}>{seg}</React.Fragment>;
+      })}
+    </span>
+  );
 }
 
 function CodeBlockCard({
@@ -448,13 +473,7 @@ export function AICopilotDrawer({
               lineHeight: 1.55,
             }}
           >
-            <div
-              dangerouslySetInnerHTML={{
-                __html: msg.text
-                  .replace(/\*\*(.*?)\*\*/g, '<strong style="color:#E2BD68;font-weight:600">$1</strong>')
-                  .replace(/`(.*?)`/g, '<code style="background:rgba(0,0,0,0.35);padding:1px 4px;border-radius:3px;color:#FDE047">$1</code>'),
-              }}
-            />
+            <FormattedText text={msg.text} />
           </div>
         ))}
 

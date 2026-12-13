@@ -87,15 +87,11 @@ export class ApiClient {
     this.defaultTimeoutMs = config.timeoutMs ?? 60000
     this.getAuthToken =
       config.getAuthToken ||
-      (() => _inMemoryAccessToken || (typeof localStorage !== 'undefined' ? localStorage.getItem('access_token') : null))
+      (() => _inMemoryAccessToken)
     this.setAuthToken =
       config.setAuthToken ||
       ((token) => {
         _inMemoryAccessToken = token
-        if (typeof localStorage !== 'undefined') {
-          if (token) localStorage.setItem('access_token', token)
-          else localStorage.removeItem('access_token')
-        }
       })
     this.onAuthError = config.onAuthError
     this.refreshTokenEndpoint = config.refreshTokenEndpoint ?? '/auth/refresh'

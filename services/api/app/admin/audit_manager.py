@@ -9,11 +9,13 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
 
 from app.admin._storage import AUDIT_DIR, append_locked, ensure_dir, get_lock
+from app.core.security import resolve_safe_path
 from app.schemas.admin import AuditEvent, AuditLogResponse
 
 
@@ -22,7 +24,9 @@ def _log_file(month_str: Optional[str] = None) -> str:
     ensure_dir(AUDIT_DIR)
     if month_str is None:
         month_str = datetime.now(timezone.utc).strftime("%Y-%m")
-    return os.path.join(AUDIT_DIR, f"audit_{month_str}.jsonl")
+    if not re.fullmatch(r"\d{4}-\d{2}", month_str):
+        raise ValueError(f"Invalid audit month format: {month_str!r}. Expected YYYY-MM.")
+    return str(resolve_safe_path(AUDIT_DIR, f"audit_{month_str}.jsonl", raise_http=False))
 
 
 def log_audit_event(

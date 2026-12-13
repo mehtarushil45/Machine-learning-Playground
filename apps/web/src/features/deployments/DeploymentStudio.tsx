@@ -270,9 +270,7 @@ function ApiIntegrationTabs({
   const [activeTab, setActiveTab] = useState<'curl' | 'curl-batch' | 'python' | 'python-batch' | 'javascript'>('curl');
   const [copied, setCopied] = useState(false);
 
-  const authToken = useMemo(() => {
-    return (typeof localStorage !== 'undefined' ? localStorage.getItem('access_token') : null) || 'YOUR_ACCESS_TOKEN';
-  }, []);
+  const authToken = 'YOUR_ACCESS_TOKEN';
 
   const batchUrl = useMemo(() => endpointUrl.replace(/\/predict$/, '/predict-batch'), [endpointUrl]);
 

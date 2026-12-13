@@ -5,7 +5,7 @@
  * All types mirror the backend Pydantic schemas exactly.
  */
 
-import { apiClient } from './apiClient';
+import { apiClient, getInMemoryAccessToken } from './apiClient';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -269,9 +269,13 @@ export const LocalDeploymentService = {
 
   /** Download pre-formatted template CSV for a deployment. */
   downloadTemplateCsv: async (deploymentId: string, filename = 'template.csv'): Promise<void> => {
-    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('access_token') : null;
+    const token = getInMemoryAccessToken();
     const res = await fetch(`/api/v1/local-deployments/${deploymentId}/template-csv`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      credentials: 'include',
+      headers: {
+        'X-ML-Auth': '1',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
     });
     if (!res.ok) throw new Error('Failed to generate template CSV');
     const blob = await res.blob();
@@ -287,16 +291,17 @@ export const LocalDeploymentService = {
 
   /** Download generated enriched batch prediction CSV file with authentication. */
   downloadEnrichedCsv: async (downloadUrl: string, filename = 'enriched_predictions.csv'): Promise<void> => {
-    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('access_token') : null;
+    const token = getInMemoryAccessToken();
     const finalUrl = downloadUrl.startsWith('http') || downloadUrl.startsWith('/api')
       ? downloadUrl
       : `/api/v1${downloadUrl.startsWith('/') ? '' : '/'}${downloadUrl}`;
-    const urlWithToken = token && !finalUrl.includes('token=')
-      ? `${finalUrl}${finalUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
-      : finalUrl;
 
-    const res = await fetch(urlWithToken, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    const res = await fetch(finalUrl, {
+      credentials: 'include',
+      headers: {
+        'X-ML-Auth': '1',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
     });
     if (!res.ok) throw new Error(`Failed to download enriched CSV (${res.status} ${res.statusText})`);
     const blob = await res.blob();

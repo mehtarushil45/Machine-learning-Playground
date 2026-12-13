@@ -18,7 +18,7 @@ Backward compatibility guarantee:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 import jwt as _jwt
@@ -26,8 +26,10 @@ from fastapi import Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth.blacklist import get_user_token_version, is_token_blacklisted
 from app.auth.oauth2 import oauth2_scheme
 from app.auth.jwt import decode_access_token
+from app.core.security import extract_role_value
 from app.dependencies import get_db
 from app.models.user import User
 from app.rbac.roles import PlatformRole
@@ -134,59 +136,116 @@ async def _build_context(
     request: Optional[Request] = None,
 ) -> WorkspaceContext:
     """Build a WorkspaceContext from a JWT token + optional workspace hint."""
+    import uuid
+
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    revoked_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Token has been revoked",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
-    # 1. Decode JWT
+    # 1. Decode JWT and validate UUID claims
     try:
         payload = decode_access_token(token)
         user_id_str: str | None = payload.get("sub")
-        org_id_str: str | None = payload.get("org")
+        org_id_claim: str | None = payload.get("org")
         jwt_workspace_id: str | None = payload.get("wid")  # V7A+ optional claim
-        if not user_id_str or not org_id_str:
+        if not user_id_str or not org_id_claim:
             raise credentials_exception
-    except _jwt.InvalidTokenError:
+        user_uuid = uuid.UUID(user_id_str)
+    except (_jwt.InvalidTokenError, ValueError):
         raise credentials_exception
 
-    # 2. Load user from DB
-    import uuid
-    result = await db.execute(select(User).where(User.id == uuid.UUID(user_id_str)))
+    # 2. Enforce Redis token blacklist and per-user bulk revocation version
+    if await is_token_blacklisted(token):
+        raise revoked_exception
+
+    token_ver: int = payload.get("ver", 0)
+    current_ver = await get_user_token_version(str(user_uuid))
+    if token_ver < current_ver:
+        raise revoked_exception
+
+    # 3. Load user from DB and enforce verified / tenant binding
+    result = await db.execute(select(User).where(User.id == user_uuid))
     user = result.scalar_one_or_none()
     if user is None:
         raise credentials_exception
 
-    # 3. Determine platform-level role
-    platform_role = getattr(user, "role", None)
-    is_owner = str(platform_role) in (PlatformRole.PLATFORM_OWNER.value, "platform_admin")
-    is_admin = str(platform_role) in (PlatformRole.ORG_ADMIN.value, "org_admin")
+    effective_org_id = str(user.organisation_id)
+    if str(org_id_claim) != effective_org_id:
+        raise credentials_exception
+
+    if not getattr(user, "is_verified", True):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Email is not verified. Please verify your email before accessing platform resources.",
+            headers={"X-Error-Code": "EMAIL_NOT_VERIFIED"},
+        )
+
+    # 4. Determine platform-level role using Enum.value safely
+    platform_role_val = extract_role_value(getattr(user, "role", None)).lower()
+    is_owner = platform_role_val in (PlatformRole.PLATFORM_OWNER.value, "platform_admin")
+    is_admin = platform_role_val in (PlatformRole.ORG_ADMIN.value, "org_admin", "admin")
     is_suspended = not getattr(user, "is_active", True)
 
-    # 4. Resolve workspace (priority: header/param > JWT claim > default)
-    workspace_id = workspace_id_hint or jwt_workspace_id
-    if not workspace_id:
-        workspace_id = await _get_default_workspace_id(user_id_str, org_id_str, db)
+    # 5. Resolve workspace (priority: header/param > JWT claim > default)
+    #    and enforce strict organisation containment.
+    from app.models.workspace import Workspace  # lazy import
 
-    # 5. Resolve workspace role
+    workspace_id: Optional[str] = None
+    explicit_hint = workspace_id_hint.strip() if isinstance(workspace_id_hint, str) and workspace_id_hint.strip() else None
+    candidate_ws_id = explicit_hint or jwt_workspace_id
+
+    if candidate_ws_id:
+        try:
+            ws_uuid = uuid.UUID(candidate_ws_id)
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid workspace identifier.",
+            )
+        ws_res = await db.execute(select(Workspace).where(Workspace.id == ws_uuid))
+        ws_obj = ws_res.scalar_one_or_none()
+        if ws_obj is None:
+            if explicit_hint:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Workspace not found.",
+                )
+            workspace_id = await _get_default_workspace_id(str(user_uuid), effective_org_id, db)
+        elif not is_owner and str(ws_obj.organisation_id) != effective_org_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: workspace belongs to a different organisation.",
+            )
+        else:
+            workspace_id = str(ws_obj.id)
+    else:
+        workspace_id = await _get_default_workspace_id(str(user_uuid), effective_org_id, db)
+
+    # 6. Resolve workspace role (only after tenant verification succeeded)
     workspace_role: Optional[str] = None
     if workspace_id:
-        workspace_role = await _resolve_workspace_role(user_id_str, workspace_id, db)
-        # Org admins and platform owners always get full access regardless of membership
+        workspace_role = await _resolve_workspace_role(str(user_uuid), workspace_id, db)
+        # Org admins (within own org) and platform owners get workspace admin fallback
         if workspace_role is None and (is_owner or is_admin):
             workspace_role = "WORKSPACE_ADMIN"
 
-    # 6. Extract correlation_id from request headers (set by client or gateway)
+    # 7. Extract correlation_id from request headers (set by client or gateway)
     correlation_id: Optional[str] = None
     if request:
         correlation_id = request.headers.get("X-Correlation-ID")
 
-    display_name = getattr(user, "full_name", None) or getattr(user, "email", user_id_str)
+    display_name = getattr(user, "full_name", None) or getattr(user, "email", str(user_uuid))
 
     return WorkspaceContext(
-        user_id=user_id_str,
-        organisation_id=org_id_str,
+        user_id=str(user_uuid),
+        organisation_id=effective_org_id,
         workspace_id=workspace_id,
         user_role=workspace_role,
         is_platform_owner=is_owner,
@@ -197,11 +256,16 @@ async def _build_context(
     )
 
 
+def _extract_request_token(request: Request, bearer_token: Optional[str]) -> Optional[str]:
+    """Resolve JWT from httpOnly cookie first, then Authorization Bearer header."""
+    return request.cookies.get("access_token") or bearer_token or None
+
+
 # ── FastAPI dependencies ──────────────────────────────────────────────────────
 
 async def get_workspace_context(
     request: Request,
-    token: str = Depends(oauth2_scheme),
+    token: Optional[str] = Depends(oauth2_scheme),
     x_workspace_id: Optional[str] = Header(None, alias="X-Workspace-ID"),
     workspace_id_query: Optional[str] = Query(None, alias="workspace_id"),
     db: AsyncSession = Depends(get_db),
@@ -215,8 +279,15 @@ async def get_workspace_context(
     ``X-Workspace-ID`` header → ``workspace_id`` query param → JWT ``wid`` claim
     → user's default workspace.
     """
+    raw_token = _extract_request_token(request, token)
+    if not raw_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     workspace_hint = x_workspace_id or workspace_id_query
-    ctx = await _build_context(token, workspace_hint, db, request)
+    ctx = await _build_context(raw_token, workspace_hint, db, request)
 
     if ctx.user_suspended:
         raise HTTPException(
@@ -238,11 +309,13 @@ async def get_optional_workspace_context(
 
     Used on V1–V6B endpoints where workspace context is advisory (backward compat).
     """
-    if not token:
+    raw_token = _extract_request_token(request, token)
+    if not raw_token:
         return None
     try:
         workspace_hint = x_workspace_id or workspace_id_query
-        return await _build_context(token, workspace_hint, db, request)
+        ctx = await _build_context(raw_token, workspace_hint, db, request)
+        return None if ctx.user_suspended else ctx
     except HTTPException:
         return None
     except Exception as exc:

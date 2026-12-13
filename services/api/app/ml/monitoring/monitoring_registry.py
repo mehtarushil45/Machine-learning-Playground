@@ -27,10 +27,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 from threading import Lock
 from typing import Any, Dict, List, Optional
+
+from app.core.security import resolve_safe_path, validate_safe_id
 
 logger = logging.getLogger("apex_ml.monitoring.registry")
 
@@ -45,7 +48,8 @@ def _monitoring_root() -> str:
 
 
 def _monitor_dir(monitoring_id: str) -> str:
-    return os.path.join(_monitoring_root(), monitoring_id)
+    safe_id = validate_safe_id(monitoring_id, "monitoring_id", raise_http=False)
+    return str(resolve_safe_path(_monitoring_root(), safe_id, raise_http=False))
 
 
 def _index_path() -> str:
@@ -65,7 +69,8 @@ def _retraining_index_path() -> str:
 
 
 def _reports_dir(monitoring_id: str, report_type: str) -> str:
-    return os.path.join(_monitor_dir(monitoring_id), f"{report_type}_reports")
+    safe_type = validate_safe_id(report_type, "report_type", raise_http=False)
+    return str(resolve_safe_path(_monitor_dir(monitoring_id), f"{safe_type}_reports", raise_http=False))
 
 
 def _alerts_dir(monitoring_id: str) -> str:
@@ -185,6 +190,8 @@ def register_monitor(config: dict) -> str:
             "model_id": config.get("model_id"),
             "monitoring_name": config.get("monitoring_name"),
             "monitoring_state": "INACTIVE",
+            "owner_id": config.get("owner_id") or config.get("created_by"),
+            "organisation_id": config.get("organisation_id"),
             "created_at": config.get("created_at"),
         }
         index.append(summary)
@@ -333,7 +340,9 @@ def get_actuals(
     If None, read all daily files sorted by date (newest first), capped at limit."""
     adir = _actuals_dir(monitoring_id)
     if date_str:
-        path = os.path.join(adir, f"{date_str}.jsonl")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+            raise ValueError(f"Invalid actuals date format: {date_str!r}. Expected YYYY-MM-DD.")
+        path = str(resolve_safe_path(adir, f"{date_str}.jsonl", raise_http=False))
         records = _read_jsonl(path)
         return records[:limit]
 
@@ -359,11 +368,11 @@ def get_actuals(
 
 def save_report(monitoring_id: str, report_type: str, report: dict) -> str:
     """Save a report. Returns report_id."""
-    report_id = report.get("report_id", f"{report_type[:2]}-unknown")
+    report_id = validate_safe_id(str(report.get("report_id", f"{report_type[:2]}-unknown")), "report_id", raise_http=False)
     rdir = _reports_dir(monitoring_id, report_type)
     os.makedirs(rdir, exist_ok=True)
     with _REGISTRY_LOCK:
-        _atomic_write(os.path.join(rdir, f"{report_id}.json"), report)
+        _atomic_write(str(resolve_safe_path(rdir, f"{report_id}.json", raise_http=False)), report)
         # Update index
         idx_path = os.path.join(rdir, "index.json")
         idx = _read_json(idx_path, default=[])
@@ -383,7 +392,8 @@ def save_report(monitoring_id: str, report_type: str, report: dict) -> str:
 
 
 def get_report(monitoring_id: str, report_type: str, report_id: str) -> Optional[dict]:
-    path = os.path.join(_reports_dir(monitoring_id, report_type), f"{report_id}.json")
+    safe_id = validate_safe_id(report_id, "report_id", raise_http=False)
+    path = str(resolve_safe_path(_reports_dir(monitoring_id, report_type), f"{safe_id}.json", raise_http=False))
     return _read_json(path, default=None)
 
 
@@ -399,11 +409,11 @@ def list_reports(monitoring_id: str, report_type: str, limit: int = 20) -> List[
 
 def save_alert(monitoring_id: str, alert: dict) -> str:
     """Save alert. Updates local and global alert indexes. Returns alert_id."""
-    alert_id = alert.get("alert_id", "al-unknown")
+    alert_id = validate_safe_id(str(alert.get("alert_id", "al-unknown")), "alert_id", raise_http=False)
     adir = _alerts_dir(monitoring_id)
     os.makedirs(adir, exist_ok=True)
     with _REGISTRY_LOCK:
-        _atomic_write(os.path.join(adir, f"{alert_id}.json"), alert)
+        _atomic_write(str(resolve_safe_path(adir, f"{alert_id}.json", raise_http=False)), alert)
         # Update local index
         idx_path = os.path.join(adir, "index.json")
         idx = _read_json(idx_path, default=[])
@@ -420,7 +430,8 @@ def save_alert(monitoring_id: str, alert: dict) -> str:
 def update_alert(monitoring_id: str, alert_id: str, updates: dict) -> dict:
     """Merge updates into alert. Returns updated alert."""
     adir = _alerts_dir(monitoring_id)
-    path = os.path.join(adir, f"{alert_id}.json")
+    safe_id = validate_safe_id(alert_id, "alert_id", raise_http=False)
+    path = str(resolve_safe_path(adir, f"{safe_id}.json", raise_http=False))
     with _REGISTRY_LOCK:
         alert = _read_json(path, default={})
         alert.update(updates)
@@ -445,7 +456,8 @@ def update_alert(monitoring_id: str, alert_id: str, updates: dict) -> dict:
 
 
 def get_alert(monitoring_id: str, alert_id: str) -> Optional[dict]:
-    path = os.path.join(_alerts_dir(monitoring_id), f"{alert_id}.json")
+    safe_id = validate_safe_id(alert_id, "alert_id", raise_http=False)
+    path = str(resolve_safe_path(_alerts_dir(monitoring_id), f"{safe_id}.json", raise_http=False))
     return _read_json(path, default=None)
 
 
@@ -521,11 +533,11 @@ def _alert_summary(alert: dict) -> dict:
 
 def save_retraining_request(request: dict) -> str:
     """Save retraining request. Returns request_id."""
-    request_id = request.get("request_id", "ret-unknown")
+    request_id = validate_safe_id(str(request.get("request_id", "ret-unknown")), "request_id", raise_http=False)
     rroot = _retraining_root()
     os.makedirs(rroot, exist_ok=True)
     with _REGISTRY_LOCK:
-        _atomic_write(os.path.join(rroot, f"{request_id}.json"), request)
+        _atomic_write(str(resolve_safe_path(rroot, f"{request_id}.json", raise_http=False)), request)
         idx = _read_json(_retraining_index_path(), default=[])
         summary = {
             "request_id": request_id,
@@ -543,7 +555,8 @@ def save_retraining_request(request: dict) -> str:
 
 
 def update_retraining_request(request_id: str, updates: dict) -> dict:
-    path = os.path.join(_retraining_root(), f"{request_id}.json")
+    safe_id = validate_safe_id(request_id, "request_id", raise_http=False)
+    path = str(resolve_safe_path(_retraining_root(), f"{safe_id}.json", raise_http=False))
     with _REGISTRY_LOCK:
         req = _read_json(path, default={})
         req.update(updates)
@@ -560,7 +573,8 @@ def update_retraining_request(request_id: str, updates: dict) -> dict:
 
 
 def get_retraining_request(request_id: str) -> Optional[dict]:
-    path = os.path.join(_retraining_root(), f"{request_id}.json")
+    safe_id = validate_safe_id(request_id, "request_id", raise_http=False)
+    path = str(resolve_safe_path(_retraining_root(), f"{safe_id}.json", raise_http=False))
     return _read_json(path, default=None)
 
 

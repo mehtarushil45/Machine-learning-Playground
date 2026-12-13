@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import types
+import uuid
 import pytest
 from httpx import AsyncClient, ASGITransport
 
+from app.dependencies import get_current_active_user
 from app.main import app
 from app.services.code_execution_service import (
     start_execution,
@@ -146,8 +149,31 @@ async def test_project_concurrency_queue():
 @pytest.mark.asyncio
 async def test_download_raw_output_endpoint():
     """Verify GET /api/v1/code-execution/{exec_id}/output/download returns raw text file."""
+    owner = types.SimpleNamespace(
+        id=uuid.uuid4(),
+        organisation_id=uuid.uuid4(),
+        email="exec-owner@example.com",
+        role="member",
+        is_active=True,
+        is_verified=True,
+    )
+    other_user = types.SimpleNamespace(
+        id=uuid.uuid4(),
+        organisation_id=uuid.uuid4(),
+        email="other@example.com",
+        role="member",
+        is_active=True,
+        is_verified=True,
+    )
     code = "print('Line A'); print('Line B')"
-    rec = await start_execution(code=code, filename="output_test.py", project_id="test_proj_exec_dl", prefer_celery=False)
+    rec = await start_execution(
+        code=code,
+        filename="output_test.py",
+        project_id="test_proj_exec_dl",
+        prefer_celery=False,
+        owner_id=str(owner.id),
+        organisation_id=str(owner.organisation_id),
+    )
 
     for _ in range(30):
         await asyncio.sleep(0.1)
@@ -157,7 +183,21 @@ async def test_download_raw_output_endpoint():
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get(f"/api/v1/code-execution/{rec.exec_id}/output/download")
+        # Unauthenticated rejected
+        unauth = await client.get(f"/api/v1/code-execution/{rec.exec_id}/output/download")
+        assert unauth.status_code == 401
+
+        # Cross-user rejected
+        app.dependency_overrides[get_current_active_user] = lambda: other_user
+        forbidden = await client.get(f"/api/v1/code-execution/{rec.exec_id}/output/download")
+        assert forbidden.status_code == 403
+
+        # Owner succeeds
+        app.dependency_overrides[get_current_active_user] = lambda: owner
+        try:
+            resp = await client.get(f"/api/v1/code-execution/{rec.exec_id}/output/download")
+        finally:
+            app.dependency_overrides.pop(get_current_active_user, None)
         assert resp.status_code == 200
         assert resp.headers["content-type"].startswith("text/plain")
         assert "attachment" in resp.headers["content-disposition"]

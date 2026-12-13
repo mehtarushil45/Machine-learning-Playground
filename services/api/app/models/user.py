@@ -31,6 +31,9 @@ class UserRole(str, enum.Enum):
     member = "member"
     viewer = "viewer"
 
+    def __str__(self) -> str:
+        return self.value
+
 
 class User(UUIDPrimaryKeyMixin, TimeStampMixin, Base):
     __tablename__ = "users"

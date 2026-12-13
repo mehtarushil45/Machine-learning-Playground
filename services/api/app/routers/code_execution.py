@@ -19,7 +19,9 @@ from fastapi import APIRouter, HTTPException, status, WebSocket, WebSocketDiscon
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.dependencies import OptionalCurrentUser
+from app.core.security import extract_role_value, validate_safe_id
+from app.dependencies import _ADMIN_ROLES, CurrentUser, get_websocket_user
+from app.models.user import User
 from app.services.code_execution_service import (
     ExecutionRecord,
     get_execution,
@@ -112,12 +114,47 @@ class RuntimeInfoResponse(BaseModel):
 
 # -- Endpoints --------------------------------------------------------------
 
+def _is_org_admin(user: User, owner_org_id: Optional[str]) -> bool:
+    """Return True if user is a platform/org admin matching *owner_org_id*."""
+    role_val = extract_role_value(getattr(user, "role", None)).lower()
+    if role_val in ("platform_owner", "platform_admin"):
+        return True
+    return role_val in _ADMIN_ROLES and (
+        owner_org_id is None or str(user.organisation_id) == str(owner_org_id)
+    )
+
+
+def _assert_exec_access(rec: ExecutionRecord, current_user: User) -> None:
+    """Enforce ownership/tenant isolation on execution records."""
+    if rec.owner_id and rec.owner_id == str(current_user.id):
+        return
+    if _is_org_admin(current_user, rec.organisation_id):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Access denied: you do not own this execution.",
+    )
+
+
+def _verify_workspace_access(project_id: str, current_user: User) -> None:
+    """Validate project_id and enforce workspace owner/org boundary."""
+    from app.services.workspace_filesystem_service import claim_or_verify_workspace_owner
+
+    validate_safe_id(project_id, label="project_id")
+    claim_or_verify_workspace_owner(
+        project_id,
+        user_id=str(current_user.id),
+        organisation_id=str(current_user.organisation_id),
+        is_admin=_is_org_admin(current_user, str(current_user.organisation_id)),
+    )
+
+
 @router.post(
     "/lint",
     response_model=LintResponse,
     summary="Lint Python code via AST, pyflakes and PEP 8",
 )
-async def lint_endpoint(payload: LintRequest) -> LintResponse:
+async def lint_endpoint(payload: LintRequest, current_user: CurrentUser) -> LintResponse:
     """Analyze Python code with native AST parser and pyflakes semantics.
 
     Returns structured diagnostics with accurate line/column numbers,
@@ -172,12 +209,16 @@ async def get_runtime_info() -> RuntimeInfoResponse:
 
 
 @router.websocket("/ws-lint")
-async def websocket_linter(websocket: WebSocket, token: Optional[str] = None) -> None:
+async def websocket_linter(websocket: WebSocket) -> None:
     """Real-time Python Language Analysis over WebSocket.
 
     Runs AST parser and pyflakes semantics in an isolated thread.
     Never executes user code.
     """
+    user = await get_websocket_user(websocket)
+    if user is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
     await websocket.accept()
     import sys
     try:
@@ -252,7 +293,7 @@ async def websocket_linter(websocket: WebSocket, token: Optional[str] = None) ->
     response_model=FormatResponse,
     summary="Format Python code safely using Black",
 )
-async def format_code(payload: FormatRequest) -> FormatResponse:
+async def format_code(payload: FormatRequest, current_user: CurrentUser) -> FormatResponse:
     """Format Python code using Black with syntax safety validation.
 
     If code has syntax errors, formatting fails safely without corrupting code.
@@ -306,18 +347,24 @@ async def format_code(payload: FormatRequest) -> FormatResponse:
 )
 async def execute_code(
     payload: ExecuteRequest,
-    user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
 ) -> ExecuteResponse:
     """Submit user Python code for sandboxed execution.
 
     Returns immediately with exec_id. Subscribe to /stream for live SSE output.
     """
+    project_id = payload.project_id or "default_project"
+    _verify_workspace_access(project_id, current_user)
+    validate_safe_id(payload.filename, label="filename")
+
     rec: ExecutionRecord = await start_execution(
         code=payload.code,
         dataset_id=payload.dataset_id,
         filename=payload.filename,
-        project_id=payload.project_id or "default_project",
+        project_id=project_id,
         timeout=payload.timeout,
+        owner_id=str(current_user.id),
+        organisation_id=str(current_user.organisation_id),
     )
     return ExecuteResponse(
         exec_id=rec.exec_id,
@@ -332,10 +379,13 @@ async def execute_code(
     "/{exec_id}/stream",
     summary="Stream execution output via SSE",
 )
-async def stream_output(exec_id: str) -> StreamingResponse:
+async def stream_output(exec_id: str, current_user: CurrentUser) -> StreamingResponse:
     """Stream stdout / stderr of a running execution as Server-Sent Events."""
-    if get_execution(exec_id) is None:
+    validate_safe_id(exec_id, label="exec_id")
+    rec = get_execution(exec_id)
+    if rec is None:
         raise HTTPException(status_code=404, detail=f"Execution '{exec_id}' not found.")
+    _assert_exec_access(rec, current_user)
 
     return StreamingResponse(
         stream_execution(exec_id),
@@ -353,11 +403,31 @@ async def stream_output(exec_id: str) -> StreamingResponse:
 )
 async def websocket_output(websocket: WebSocket, exec_id: str) -> None:
     """Stream execution stdout/stderr over WebSocket with real-time interactive control."""
-    await websocket.accept()
-    if get_execution(exec_id) is None:
+    user = await get_websocket_user(websocket)
+    if user is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    try:
+        validate_safe_id(exec_id, label="exec_id")
+    except HTTPException:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    rec = get_execution(exec_id)
+    if rec is None:
+        await websocket.accept()
         await websocket.send_json({"type": "error", "error": f"Execution '{exec_id}' not found."})
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
+
+    try:
+        _assert_exec_access(rec, user)
+    except HTTPException:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    await websocket.accept()
 
     # Background task to listen for client commands (e.g. stop)
     async def listen_client():
@@ -391,8 +461,16 @@ async def websocket_output(websocket: WebSocket, exec_id: str) -> None:
     "/{exec_id}/stop",
     summary="Stop a running execution",
 )
-async def stop_running(exec_id: str) -> dict:
+async def stop_running(exec_id: str, current_user: CurrentUser) -> dict:
     """Send SIGTERM (then SIGKILL) to a running execution."""
+    validate_safe_id(exec_id, label="exec_id")
+    rec = get_execution(exec_id)
+    if rec is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Execution '{exec_id}' not found or already finished.",
+        )
+    _assert_exec_access(rec, current_user)
     stopped = await stop_execution(exec_id)
     if not stopped:
         raise HTTPException(
@@ -407,11 +485,13 @@ async def stop_running(exec_id: str) -> dict:
     response_model=ExecutionResult,
     summary="Get execution result",
 )
-async def get_result(exec_id: str) -> ExecutionResult:
+async def get_result(exec_id: str, current_user: CurrentUser) -> ExecutionResult:
     """Return the full result (stdout, stderr, artifacts) of a finished execution."""
+    validate_safe_id(exec_id, label="exec_id")
     rec = get_execution(exec_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Execution '{exec_id}' not found.")
+    _assert_exec_access(rec, current_user)
 
     duration = None
     if rec.started_at and rec.finished_at:
@@ -436,11 +516,13 @@ async def get_result(exec_id: str) -> ExecutionResult:
     "/{exec_id}/output/download",
     summary="Download full raw execution output as text file",
 )
-async def download_execution_output(exec_id: str):
+async def download_execution_output(exec_id: str, current_user: CurrentUser):
     """Download full raw stdout/stderr output of an execution."""
+    validate_safe_id(exec_id, label="exec_id")
     rec = get_execution(exec_id)
     if rec is None:
         raise HTTPException(status_code=404, detail=f"Execution '{exec_id}' not found.")
+    _assert_exec_access(rec, current_user)
 
     from fastapi.responses import Response
     content = rec.raw_output or (rec.stdout + ("\n" + rec.stderr if rec.stderr else ""))
@@ -457,9 +539,14 @@ async def download_execution_output(exec_id: str):
     "",
     summary="List recent executions",
 )
-async def list_recent() -> list:
-    """Return summary of all tracked executions (newest-relevant)."""
-    return list_executions()
+async def list_recent(current_user: CurrentUser) -> list:
+    """Return summary of tracked executions owned by current user (or all for org admins)."""
+    is_admin = _is_org_admin(current_user, str(current_user.organisation_id))
+    return list_executions(
+        owner_id=str(current_user.id),
+        organisation_id=str(current_user.organisation_id),
+        include_org=is_admin,
+    )
 
 
 # -- Workspace Filesystem Schemas & Endpoints -------------------------------
@@ -505,47 +592,54 @@ class WorkspaceSyncDatasetRequest(BaseModel):
 
 
 @router.get("/workspaces/{project_id}/files", response_model=WorkspaceFilesResponse, summary="List project workspace files")
-async def get_workspace_files(project_id: str) -> WorkspaceFilesResponse:
+async def get_workspace_files(project_id: str, current_user: CurrentUser) -> WorkspaceFilesResponse:
     from app.services.workspace_filesystem_service import list_workspace_files, ensure_project_workspace
+    _verify_workspace_access(project_id, current_user)
     ensure_project_workspace(project_id)
     files = list_workspace_files(project_id)
     return WorkspaceFilesResponse(project_id=project_id, files=files)
 
 
 @router.get("/workspaces/{project_id}/file", response_model=WorkspaceFileContentResponse, summary="Read workspace file")
-async def get_workspace_file_content(project_id: str, filename: str) -> WorkspaceFileContentResponse:
+async def get_workspace_file_content(project_id: str, filename: str, current_user: CurrentUser) -> WorkspaceFileContentResponse:
     from app.services.workspace_filesystem_service import read_workspace_file
+    _verify_workspace_access(project_id, current_user)
     content = read_workspace_file(project_id, filename)
     return WorkspaceFileContentResponse(project_id=project_id, filename=filename, content=content)
 
 
 @router.post("/workspaces/{project_id}/file", summary="Save workspace file")
-async def save_workspace_file(project_id: str, payload: WorkspaceSaveFileRequest) -> dict:
+async def save_workspace_file(project_id: str, payload: WorkspaceSaveFileRequest, current_user: CurrentUser) -> dict:
     from app.services.workspace_filesystem_service import write_workspace_file
+    _verify_workspace_access(project_id, current_user)
     return write_workspace_file(project_id, payload.filename, payload.content)
 
 
 @router.post("/workspaces/{project_id}/create-file", summary="Create file or folder")
-async def create_new_workspace_file(project_id: str, payload: WorkspaceCreateFileRequest) -> dict:
+async def create_new_workspace_file(project_id: str, payload: WorkspaceCreateFileRequest, current_user: CurrentUser) -> dict:
     from app.services.workspace_filesystem_service import create_workspace_file
+    _verify_workspace_access(project_id, current_user)
     return create_workspace_file(project_id, payload.filename, payload.content or "", bool(payload.is_dir))
 
 
 @router.post("/workspaces/{project_id}/rename-file", summary="Rename workspace file")
-async def rename_existing_workspace_file(project_id: str, payload: WorkspaceRenameFileRequest) -> dict:
+async def rename_existing_workspace_file(project_id: str, payload: WorkspaceRenameFileRequest, current_user: CurrentUser) -> dict:
     from app.services.workspace_filesystem_service import rename_workspace_file
+    _verify_workspace_access(project_id, current_user)
     return rename_workspace_file(project_id, payload.old_filename, payload.new_filename)
 
 
 @router.delete("/workspaces/{project_id}/file", summary="Delete workspace file")
-async def delete_existing_workspace_file(project_id: str, filename: str) -> dict:
+async def delete_existing_workspace_file(project_id: str, filename: str, current_user: CurrentUser) -> dict:
     from app.services.workspace_filesystem_service import delete_workspace_file
+    _verify_workspace_access(project_id, current_user)
     return delete_workspace_file(project_id, filename)
 
 
 @router.post("/workspaces/{project_id}/sync-dataset", summary="Sync dataset to data/")
-async def sync_dataset_route(project_id: str, payload: WorkspaceSyncDatasetRequest) -> dict:
+async def sync_dataset_route(project_id: str, payload: WorkspaceSyncDatasetRequest, current_user: CurrentUser) -> dict:
     from app.services.workspace_filesystem_service import sync_dataset_to_workspace
+    _verify_workspace_access(project_id, current_user)
     success = sync_dataset_to_workspace(project_id, payload.dataset_id)
     return {"project_id": project_id, "mounted": success}
 

@@ -156,9 +156,7 @@ export function subscribeToJobProgressSSE(
   const baseUrl = typeof window !== 'undefined' && rawBase.includes('localhost:8000')
     ? rawBase.replace(/https?:\/\/localhost:8000/i, '') || '/api/v1'
     : rawBase
-  const token = typeof localStorage !== 'undefined' ? localStorage.getItem('access_token') : null
-  const tokenQuery = token ? `?token=${encodeURIComponent(token)}` : ''
-  const url = `${baseUrl}/jobs/${jobId}/stream${tokenQuery}`
+  const url = `${baseUrl}/jobs/${jobId}/stream`
 
   let eventSource: EventSource | null = null
   let reconnectAttempts = 0

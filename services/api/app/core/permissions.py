@@ -7,7 +7,7 @@ FastAPI dependency guards for endpoint authorization.
 import enum
 from typing import Dict, Set
 
-from fastapi import Depends, HTTPException, status
+from fastapi import HTTPException, status
 
 from app.models.user import User, UserRole
 
@@ -142,23 +142,15 @@ ROLE_PERMISSIONS: Dict[UserRole, Set[Permission]] = {
     },
     UserRole.member: {
         Permission.ORG_READ,
-        Permission.COURSE_CREATE,
-        Permission.CLASSROOM_CREATE,
-        Permission.CLASSROOM_MANAGE,
         Permission.CLASSROOM_JOIN,
-        Permission.ASSIGNMENT_CREATE,
         Permission.ASSIGNMENT_VIEW,
         Permission.ASSIGNMENT_SUBMIT,
         Permission.SUBMISSION_VIEW,
-        Permission.SUBMISSION_REVIEW,
-        Permission.SUBMISSION_EVALUATE,
         Permission.DATASET_UPLOAD,
         Permission.MODEL_TRAIN,
-        Permission.MODEL_DEPLOY,
         Permission.MODEL_COMPARE,
         Permission.PORTFOLIO_CREATE,
         Permission.PORTFOLIO_VIEW,
-        Permission.PORTFOLIO_PUBLISH,
     },
     UserRole.viewer: {
         Permission.ORG_READ,

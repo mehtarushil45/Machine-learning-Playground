@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import types
+import uuid
 import pytest
 from httpx import AsyncClient, ASGITransport
 from unittest.mock import patch, MagicMock
 
+from app.dependencies import get_current_active_user
 from app.main import app
 from app.services.code_execution_service import (
     start_execution,
@@ -95,30 +98,52 @@ sys.stderr.write("Sample warning message\\n")
 
 
 @pytest.mark.asyncio
-async def test_code_execution_api_routes():
+async def test_code_execution_api_routes(tmp_path, monkeypatch):
     """Verify HTTP API endpoints for code execution submission and status."""
+    from app.services import workspace_filesystem_service as wfs
+
+    monkeypatch.setattr(wfs, "WORKSPACES_ROOT", str(tmp_path / "workspaces"))
+    fake_user = types.SimpleNamespace(
+        id=uuid.uuid4(),
+        organisation_id=uuid.uuid4(),
+        email="exec-dist@example.com",
+        role="member",
+        is_active=True,
+        is_verified=True,
+    )
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # Submit code
-        resp = await client.post(
+        # Unauthenticated rejected
+        unauth = await client.post(
             "/api/v1/code-execution/execute",
-            json={
-                "code": "print('API Test Exec')",
-                "filename": "api_test.py",
-                "timeout": 30,
-            },
+            json={"code": "print('API Test Exec')", "filename": "api_test.py", "timeout": 30},
         )
-        assert resp.status_code == 202
-        data = resp.json()
-        exec_id = data["exec_id"]
-        assert exec_id
+        assert unauth.status_code == 401
 
-        # Check result
-        await asyncio.sleep(0.5)
-        res_get = await client.get(f"/api/v1/code-execution/{exec_id}")
-        assert res_get.status_code == 200
-        res_data = res_get.json()
-        assert res_data["exec_id"] == exec_id
+        app.dependency_overrides[get_current_active_user] = lambda: fake_user
+        try:
+            # Submit code
+            resp = await client.post(
+                "/api/v1/code-execution/execute",
+                json={
+                    "code": "print('API Test Exec')",
+                    "filename": "api_test.py",
+                    "timeout": 30,
+                },
+            )
+            assert resp.status_code == 202
+            data = resp.json()
+            exec_id = data["exec_id"]
+            assert exec_id
+
+            # Check result
+            await asyncio.sleep(0.5)
+            res_get = await client.get(f"/api/v1/code-execution/{exec_id}")
+            assert res_get.status_code == 200
+            res_data = res_get.json()
+            assert res_data["exec_id"] == exec_id
+        finally:
+            app.dependency_overrides.pop(get_current_active_user, None)
 
 
 @pytest.mark.asyncio

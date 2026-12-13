@@ -235,7 +235,7 @@ async def get_dashboard(
     retraining_data = _safe_get(lambda: _agg_retraining(workspace_id), {})
 
     # \u2500\u2500 Storage usage \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
-    storage_data = _safe_get(lambda: _agg_storage(workspace_id, db), {"used_gb": 0.0, "quota_gb": None})
+    storage_data = _safe_get(lambda: _agg_storage(workspace_id, org_id), {"used_gb": 0.0, "quota_gb": None})
 
     # \u2500\u2500 Recent activity \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
     recent_activity = _safe_get(
@@ -415,19 +415,34 @@ def _agg_retraining(workspace_id: str) -> dict:
     return {"pending": pending, "approved": approved}
 
 
-def _agg_storage(workspace_id: str, db) -> dict:
-    """Estimate storage usage from upload directory sizes (advisory only)."""
+def _agg_storage(workspace_id: str, org_id: str) -> dict:
+    """Estimate storage usage scoped strictly to the tenant's upload & workspace folders."""
+    from app.config import settings
+    from app.core.security import resolve_safe_path, validate_safe_id
+
     used_bytes = 0
-    upload_root = os.path.join("uploads")
-    if os.path.isdir(upload_root):
-        for dirpath, _, filenames in os.walk(upload_root):
-            for fname in filenames:
-                try:
-                    used_bytes += os.path.getsize(os.path.join(dirpath, fname))
-                except OSError:
-                    pass
+    candidate_dirs = []
+    try:
+        safe_org = validate_safe_id(org_id, "organisation_id", raise_http=False)
+        candidate_dirs.append(str(resolve_safe_path(settings.upload_dir, safe_org, raise_http=False)))
+    except ValueError:
+        pass
+    try:
+        safe_ws = validate_safe_id(workspace_id, "workspace_id", raise_http=False)
+        candidate_dirs.append(str(resolve_safe_path(settings.upload_dir, "workspaces", safe_ws, raise_http=False)))
+    except ValueError:
+        pass
+
+    for scope_dir in candidate_dirs:
+        if os.path.isdir(scope_dir):
+            for dirpath, _, filenames in os.walk(scope_dir):
+                for fname in filenames:
+                    try:
+                        used_bytes += os.path.getsize(os.path.join(dirpath, fname))
+                    except OSError:
+                        pass
     used_gb = round(used_bytes / (1024 ** 3), 4)
-    return {"used_gb": used_gb, "quota_gb": None}  # quota from settings if needed
+    return {"used_gb": used_gb, "quota_gb": None}
 
 
 def _get_recent_activity(org_id: str, workspace_id: str) -> list[dict]:

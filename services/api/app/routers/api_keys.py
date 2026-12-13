@@ -8,14 +8,18 @@ This router creates/lists/revokes keys for the authenticated user.
 
 from __future__ import annotations
 
-from typing import Annotated, Optional
+import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_db
+from app.rbac import evaluate_permission
+from app.rbac.roles import Permission
 from app.rbac.workspace_context import get_workspace_context, WorkspaceContext
-from app.schemas.api_key import ApiKeyCreate, ApiKeyCreatedResponse, ApiKeyResponse, ApiKeyRevokeResponse
+from app.schemas.api_key import ApiKeyCreate, ApiKeyCreatedResponse, ApiKeyRevokeResponse
 
 router = APIRouter(prefix="/api-keys", tags=["API Keys (V7A)"])
 
@@ -38,16 +42,47 @@ async def create_api_key(
     The ``raw_key`` in the response is shown **once only** and never stored.
     Store it immediately in a secure location.
     """
+    from app.models.workspace import Workspace
     from app.ml.api_key_manager import create_api_key as _create
     from app.ml.activity_feed import log_event_nonblocking, ActivityEventType
+
+    target_ws_id = body.workspace_id or ctx.workspace_id
+    if target_ws_id:
+        try:
+            ws_uuid = uuid.UUID(str(target_ws_id))
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid workspace_id.")
+        ws_res = await db.execute(select(Workspace).where(Workspace.id == ws_uuid))
+        ws_obj = ws_res.scalar_one_or_none()
+        if ws_obj is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found.")
+        if not ctx.is_platform_owner and str(ws_obj.organisation_id) != ctx.organisation_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied: workspace belongs to another organisation.",
+            )
+
+    valid_scopes = {p.value for p in Permission}
+    requested_scopes = body.scopes or []
+    for scope in requested_scopes:
+        if scope not in valid_scopes:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unknown API key scope '{scope}'.",
+            )
+        if not ctx.is_platform_owner and not ctx.is_org_admin and not evaluate_permission(ctx, scope):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Cannot grant API key scope '{scope}' exceeding caller permissions.",
+            )
 
     result = await _create(
         db=db,
         user_id=ctx.user_id,
         org_id=ctx.organisation_id,
         name=body.name,
-        workspace_id=body.workspace_id or ctx.workspace_id,
-        scopes=body.scopes or [],
+        workspace_id=target_ws_id,
+        scopes=requested_scopes,
         expires_at=body.expires_at,
     )
 
@@ -95,7 +130,17 @@ async def revoke_api_key(
     from app.ml.activity_feed import log_event_nonblocking, ActivityEventType
 
     try:
-        result = await _revoke(db, key_id, ctx.user_id)
+        result = await _revoke(
+            db,
+            key_id,
+            ctx.user_id,
+            org_id=ctx.organisation_id,
+            is_admin=(ctx.is_platform_owner or ctx.is_org_admin),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
@@ -128,6 +173,16 @@ async def rotate_api_key(
     from app.ml.api_key_manager import rotate_api_key as _rotate
 
     try:
-        return await _rotate(db, key_id, ctx.user_id)
+        return await _rotate(
+            db,
+            key_id,
+            ctx.user_id,
+            org_id=ctx.organisation_id,
+            is_admin=(ctx.is_platform_owner or ctx.is_org_admin),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     except KeyError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))

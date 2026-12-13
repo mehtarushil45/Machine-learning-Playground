@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from typing import List
 
 from app.admin._storage import BACKUP_DIR, atomic_write, ensure_dir, get_lock
+from app.core.security import resolve_safe_path, validate_safe_id
 from app.schemas.admin import BackupResponse
 
 
@@ -58,7 +59,8 @@ def restore_backup(backup_id: str, confirm_overwrite: bool = False) -> bool:
     if not confirm_overwrite:
         raise ValueError("Overwrite confirmation required to restore a backup. Set confirm_overwrite=true.")
     ensure_dir(BACKUP_DIR)
-    path = os.path.join(BACKUP_DIR, f"{backup_id}.json")
+    safe_id = validate_safe_id(backup_id, "backup_id", raise_http=False)
+    path = str(resolve_safe_path(BACKUP_DIR, f"{safe_id}.json", raise_http=False))
     lock = get_lock("backup")
     with lock:
         if not os.path.exists(path):
@@ -70,7 +72,8 @@ def restore_backup(backup_id: str, confirm_overwrite: bool = False) -> bool:
 def delete_backup(backup_id: str) -> bool:
     """Delete a backup metadata entry."""
     ensure_dir(BACKUP_DIR)
-    path = os.path.join(BACKUP_DIR, f"{backup_id}.json")
+    safe_id = validate_safe_id(backup_id, "backup_id", raise_http=False)
+    path = str(resolve_safe_path(BACKUP_DIR, f"{safe_id}.json", raise_http=False))
     lock = get_lock("backup")
     with lock:
         if os.path.exists(path):

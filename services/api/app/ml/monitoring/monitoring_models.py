@@ -58,7 +58,9 @@ def make_monitoring_config(
     performance_config: Optional[Dict[str, Any]] = None,
     system_config: Optional[Dict[str, Any]] = None,
     alert_config: Optional[Dict[str, Any]] = None,
-    scheduled_retraining_cron: Optional[str] = None
+    scheduled_retraining_cron: Optional[str] = None,
+    owner_id: Optional[str] = None,
+    organisation_id: Optional[str] = None,
 ) -> dict:
     return {
         "monitoring_id": new_id("mon-"),
@@ -81,6 +83,8 @@ def make_monitoring_config(
         "feature_baseline_id": None,
         "performance_baseline_id": None,
         "created_by": created_by,
+        "owner_id": owner_id or created_by,
+        "organisation_id": organisation_id,
         "created_at": utc_now(),
         "updated_at": utc_now(),
         "schema_version": SCHEMA_VERSION

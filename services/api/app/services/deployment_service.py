@@ -19,6 +19,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.security import hash_api_key, mask_api_key
 from app.models.deployment import Deployment, DeploymentStatus
 from app.schemas.deployment import DeploymentCreate, DeploymentResponse
 
@@ -27,13 +28,13 @@ logger = logging.getLogger("apex_ml.deployment_service")
 _VALID_STATUSES = {s.value for s in DeploymentStatus}
 
 
-def _to_response(dep: Deployment) -> DeploymentResponse:
-    """Map ORM Deployment instance → Pydantic DeploymentResponse."""
+def _to_response(dep: Deployment, *, raw_api_key: Optional[str] = None) -> DeploymentResponse:
+    """Map ORM Deployment instance -> Pydantic DeploymentResponse."""
     return DeploymentResponse(
         deployment_id=str(dep.id),
         model_id=dep.model_id,
         deployment_name=dep.deployment_name,
-        api_key=dep.api_key,
+        api_key=mask_api_key(dep.api_key, raw_key=raw_api_key),
         endpoint_url=dep.endpoint_url,
         status=dep.status,
         rate_limit_rpm=dep.rate_limit_rpm,
@@ -51,14 +52,14 @@ async def create_deployment(
 ) -> DeploymentResponse:
     """Create and persist a new model deployment endpoint."""
     dep_id = uuid.uuid4()
-    api_key = f"ak_live_{secrets.token_hex(16)}"
+    raw_api_key = f"ak_live_{secrets.token_hex(16)}"
     endpoint_url = f"{base_url.rstrip('/')}/api/v1/deployments/{dep_id}/predict"
 
     dep = Deployment(
         id=dep_id,
         deployment_name=payload.deployment_name,
         model_id=payload.model_id,
-        api_key=api_key,
+        api_key=hash_api_key(raw_api_key),
         endpoint_url=endpoint_url,
         status=DeploymentStatus.ACTIVE.value,
         rate_limit_rpm=payload.rate_limit_rpm,
@@ -71,7 +72,7 @@ async def create_deployment(
     await db.refresh(dep)
 
     logger.info("Created deployment %s for model %s (owner=%s).", dep.id, dep.model_id, owner_id)
-    return _to_response(dep)
+    return _to_response(dep, raw_api_key=raw_api_key)
 
 
 async def list_deployments(
@@ -158,9 +159,9 @@ async def increment_request_counter(
 
 
 async def get_deployment_api_key(deployment_id: str, *, db: AsyncSession) -> str:
-    """Return the stored api_key for a deployment — used by the inference guard."""
+    """Return a masked API key placeholder for an existing deployment."""
     dep = await get_deployment(deployment_id, db=db)
-    return dep.api_key
+    return mask_api_key(dep.api_key)
 
 
 async def get_deployment_info(deployment_id: str, *, db: AsyncSession) -> Dict[str, Any]:

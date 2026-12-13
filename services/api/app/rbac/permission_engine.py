@@ -14,7 +14,7 @@ Resolution order:
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from fastapi import Depends, HTTPException, status
 
@@ -47,17 +47,17 @@ def evaluate_permission(
     Returns:
         True if permission is granted, False otherwise.
     """
-    # 1. Platform owner bypasses everything
-    if workspace_context.is_platform_owner:
-        return True
-
-    # 2. Suspended users are denied regardless of role
+    # 1. Suspended users are always denied regardless of role
     if workspace_context.user_suspended:
         logger.warning(
             "Permission denied — user %s is SUSPENDED",
             workspace_context.user_id,
         )
         return False
+
+    # 2. Platform owner bypasses workspace checks when active
+    if workspace_context.is_platform_owner:
+        return True
 
     # 3. Org admin within their own org — uses ORG_ADMIN permission set
     if workspace_context.is_org_admin:
@@ -99,12 +99,15 @@ def evaluate_owner_permission(
     Returns:
         True if granted, False otherwise.
     """
-    # Platform owner and Org admin bypass owner restrictions
-    if workspace_context.is_platform_owner or workspace_context.is_org_admin:
+    if workspace_context.user_suspended:
+        return False
+
+    # Platform owner bypasses owner restrictions when active
+    if workspace_context.is_platform_owner:
         return True
 
-    # Workspace admin bypasses owner restrictions
-    if workspace_context.user_role == "WORKSPACE_ADMIN":
+    # Org admin and Workspace admin bypass owner restrictions within verified org/workspace
+    if workspace_context.is_org_admin or workspace_context.user_role == "WORKSPACE_ADMIN":
         return evaluate_permission(workspace_context, permission)
 
     # For everyone else, the resource must belong to the requesting user

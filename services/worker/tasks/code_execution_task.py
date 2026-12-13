@@ -78,7 +78,7 @@ def _register_sandbox_model(sandbox: str, artifacts: List[str], exec_id: str, da
         if art.endswith(".joblib") or art.endswith(".pkl"):
             try:
                 from app.ml.model_registry import register_model, _REGISTRY_ROOT
-                art_src = os.path.join(sandbox, art)
+                art_src = _safe_sandbox_path(sandbox, Path(art).name)
                 model_id = f"model-exec-{exec_id[:8]}"
                 dest_dir = os.path.join(_REGISTRY_ROOT, model_id)
                 os.makedirs(dest_dir, exist_ok=True)
@@ -164,6 +164,18 @@ def _register_sandbox_model(sandbox: str, artifacts: List[str], exec_id: str, da
     return None
 
 
+def _safe_sandbox_path(sandbox: str, rel_name: str) -> str:
+    """Resolve *rel_name* strictly inside *sandbox*, rejecting traversal or separators."""
+    clean = os.path.basename((rel_name or "").replace("\\", "/").strip())
+    if not clean or clean in (".", "..") or "\x00" in clean:
+        raise ValueError(f"Invalid sandbox path: {rel_name!r}")
+    base = Path(sandbox).resolve()
+    target = (base / clean).resolve()
+    if target == base or not target.is_relative_to(base):
+        raise ValueError(f"Sandbox path escape rejected: {rel_name!r}")
+    return str(target)
+
+
 @celery_app.task(name="execute_code_sandbox", bind=True, max_retries=1)
 def execute_code_sandbox(
     self: Any,
@@ -176,7 +188,7 @@ def execute_code_sandbox(
     """Execute Python code in an isolated worker sandbox with streaming output."""
     redis_client = _get_redis_client()
     sandbox = tempfile.mkdtemp(prefix=f"mlpg_celery_{exec_id[:8]}_")
-    code_path = os.path.join(sandbox, filename)
+    code_path = _safe_sandbox_path(sandbox, filename)
     started_at = time.monotonic()
 
     # Initial status update in Redis
@@ -222,57 +234,59 @@ def execute_code_sandbox(
         }
 
     # Stage dataset CSV into execution sandbox
+    primary_csv: Optional[str] = None
     try:
         from services.worker.core.dataset_loader import find_dataset_path
 
         csv_refs = re.findall(r'[\'"]([^\'"]+\.(?:csv|parquet|pq))[\'"]', code)
         staged_files: set[str] = set()
-        primary_csv: Optional[str] = None
 
         if dataset_id:
             try:
                 primary_csv = find_dataset_path(dataset_id)
                 if primary_csv and os.path.isfile(primary_csv):
                     bname = os.path.basename(primary_csv)
-                    shutil.copy2(primary_csv, os.path.join(sandbox, bname))
+                    shutil.copy2(primary_csv, _safe_sandbox_path(sandbox, bname))
                     staged_files.add(bname)
-                    # Also stage as canonical dataset.csv
-                    shutil.copy2(primary_csv, os.path.join(sandbox, "dataset.csv"))
+                    shutil.copy2(primary_csv, _safe_sandbox_path(sandbox, "dataset.csv"))
                     staged_files.add("dataset.csv")
             except Exception as d_exc:
                 logger.debug("Dataset path lookup failed for %s: %s", dataset_id, d_exc)
 
-        # Inspect Python source for any referenced dataset filenames (e.g. pd.read_csv('housing.csv'))
         for ref in csv_refs:
             ref_base = os.path.basename(ref)
-            if ref_base in staged_files and os.path.exists(os.path.join(sandbox, ref_base)):
+            if not ref_base or ref_base in staged_files:
                 continue
             try:
+                ref_dest = _safe_sandbox_path(sandbox, ref_base)
+                if os.path.exists(ref_dest):
+                    continue
                 found_ref = find_dataset_path(ref_base)
                 if found_ref and os.path.isfile(found_ref):
-                    shutil.copy2(found_ref, os.path.join(sandbox, ref_base))
+                    shutil.copy2(found_ref, ref_dest)
                     staged_files.add(ref_base)
                     if not primary_csv:
                         primary_csv = found_ref
-                        shutil.copy2(found_ref, os.path.join(sandbox, "dataset.csv"))
+                        shutil.copy2(found_ref, _safe_sandbox_path(sandbox, "dataset.csv"))
                         staged_files.add("dataset.csv")
             except Exception as ref_exc:
                 logger.debug("Could not resolve referenced dataset %s: %s", ref_base, ref_exc)
 
-        # If code references a CSV but we only found primary_csv under another name, copy primary to ref name
         if primary_csv and os.path.isfile(primary_csv):
             for ref in csv_refs:
                 ref_base = os.path.basename(ref)
-                dest = os.path.join(sandbox, ref_base)
+                if not ref_base:
+                    continue
+                dest = _safe_sandbox_path(sandbox, ref_base)
                 if not os.path.exists(dest):
                     shutil.copy2(primary_csv, dest)
                     staged_files.add(ref_base)
     except Exception as stage_exc:
         logger.warning("Error staging dataset files into Celery execution sandbox: %s", stage_exc)
 
-    # Ensure canonical dataset.csv exists in the sandbox (synthesize if not present)
+    # Synthesize demo dataset.csv ONLY when no real dataset was staged
     dest_canonical = os.path.join(sandbox, "dataset.csv")
-    if not os.path.exists(dest_canonical):
+    if not os.path.exists(dest_canonical) and primary_csv is None:
         try:
             import numpy as np
             import pandas as pd
@@ -289,7 +303,6 @@ def execute_code_sandbox(
                 "category": np.random.choice(["A", "B", "C"], size=n_samples),
                 "target": np.random.choice([0, 1], size=n_samples),
             })
-            # Ensure target column names parsed from code exist in synthetic dataset
             code_targets = re.findall(r'(?:target_col|target)\s*=\s*[\'"]([^\'"]+)[\'"]', code)
             for t_col in code_targets:
                 col_name = str(t_col)
@@ -301,31 +314,13 @@ def execute_code_sandbox(
             demo_df.to_csv(dest_canonical, index=False)
             csv_refs = re.findall(r'[\'"]([^\'"]+\.csv)[\'"]', code)
             for ref in csv_refs:
-                ref_dest = os.path.join(sandbox, os.path.basename(ref))
-                if not os.path.exists(ref_dest):
-                    demo_df.to_csv(ref_dest, index=False)
+                ref_base = os.path.basename(ref)
+                if ref_base:
+                    ref_dest = _safe_sandbox_path(sandbox, ref_base)
+                    if not os.path.exists(ref_dest):
+                        demo_df.to_csv(ref_dest, index=False)
         except Exception as syn_exc:
             logger.debug("Synthetic dataset generation failed: %s", syn_exc)
-    else:
-        try:
-            import pandas as pd
-            header_cols = set(pd.read_csv(dest_canonical, nrows=0).columns)
-            code_targets = re.findall(r'(?:target_col|target)\s*=\s*[\'"]([^\'"]+)[\'"]', code)
-            needed_cols = [t for t in code_targets if t not in header_cols]
-            if "target" not in header_cols and "'target'" in code:
-                needed_cols.append("target")
-            if "loan_status" in code and "loan_status" not in header_cols:
-                needed_cols.append("loan_status")
-
-            if needed_cols:
-                df_chk = pd.read_csv(dest_canonical)
-                import numpy as np
-                for col in needed_cols:
-                    if col not in df_chk.columns:
-                        df_chk[col] = list(np.random.choice([0, 1], size=len(df_chk)))
-                df_chk.to_csv(dest_canonical, index=False)
-        except Exception:
-            pass
 
     # Clean, isolated execution environment: strict allowlist of harmless variables only
     _ALLOWED_ENV_VARS = {

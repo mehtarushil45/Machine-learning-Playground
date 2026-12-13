@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 logger = logging.getLogger(__name__)
 
+import html as _html
 import json
 import logging
 import os
@@ -17,6 +18,13 @@ from datetime import datetime, timezone
 from threading import Lock
 from typing import Any, Dict, List, Optional
 
+from app.core.security import (
+    hash_api_key,
+    mask_api_key,
+    resolve_safe_path,
+    validate_safe_id,
+    verify_api_key,
+)
 from app.ml.inference_engine import load_model, predict
 from app.schemas.deployment import (
     DeploymentCreate,
@@ -65,20 +73,24 @@ def _save_index() -> None:
 _load_index()
 
 
+def _masked_response(dep_dict: Dict[str, Any]) -> DeploymentResponse:
+    return DeploymentResponse(**{**dep_dict, "api_key": mask_api_key(dep_dict.get("api_key"))})
+
+
 def create_deployment(payload: DeploymentCreate, base_url: str = "http://localhost:8000") -> DeploymentResponse:
     """Create a 1-click model deployment endpoint with API key and rate limits."""
     # Verify model exists & is loadable
     container = load_model(model_id=payload.model_id)
 
     dep_id = f"dep-{uuid.uuid4().hex[:10]}"
-    api_key = f"ak_live_{secrets.token_hex(16)}"
+    raw_api_key = f"ak_live_{secrets.token_hex(16)}"
     endpoint_url = f"{base_url.rstrip('/')}/api/v1/deployments/{dep_id}/predict"
 
     dep_dict = {
         "deployment_id": dep_id,
         "model_id": container.model_id,
         "deployment_name": payload.deployment_name,
-        "api_key": api_key,
+        "api_key": hash_api_key(raw_api_key),
         "endpoint_url": endpoint_url,
         "status": "ACTIVE",
         "rate_limit_rpm": payload.rate_limit_rpm,
@@ -93,20 +105,20 @@ def create_deployment(payload: DeploymentCreate, base_url: str = "http://localho
         _save_index()
 
     logger.info("Created deployment %s for model %s.", dep_id, payload.model_id)
-    return DeploymentResponse(**dep_dict)
+    return DeploymentResponse(**{**dep_dict, "api_key": raw_api_key})
 
 
 def get_deployment(deployment_id: str) -> Optional[DeploymentResponse]:
     """Retrieve deployment details by ID."""
     with _CACHE_LOCK:
         d = _DEPLOYMENTS_CACHE.get(deployment_id)
-        return DeploymentResponse(**d) if d else None
+        return _masked_response(d) if d else None
 
 
 def list_deployments() -> List[DeploymentResponse]:
     """List all registered deployments."""
     with _CACHE_LOCK:
-        return [DeploymentResponse(**d) for d in _DEPLOYMENTS_CACHE.values()]
+        return [_masked_response(d) for d in _DEPLOYMENTS_CACHE.values()]
 
 
 def predict_deployed_model(
@@ -124,7 +136,7 @@ def predict_deployed_model(
             raise ValueError(f"Deployment '{deployment_id}' is currently {dep.get('status')}.")
 
         if dep.get("require_api_key"):
-            if not provided_api_key or provided_api_key != dep.get("api_key"):
+            if not verify_api_key(provided_api_key, dep.get("api_key")):
                 raise PermissionError("Invalid or missing X-API-Key header authentication.")
 
         dep["total_requests"] = int(dep.get("total_requests", 0)) + 1
@@ -156,7 +168,7 @@ def update_deployment_status(deployment_id: str, new_status: str) -> DeploymentR
             raise KeyError(f"Deployment '{deployment_id}' not found.")
         _DEPLOYMENTS_CACHE[deployment_id]["status"] = new_status.upper()
         _save_index()
-        return DeploymentResponse(**_DEPLOYMENTS_CACHE[deployment_id])
+        return _masked_response(_DEPLOYMENTS_CACHE[deployment_id])
 
 
 def generate_integration_snippets(
@@ -173,7 +185,7 @@ def generate_integration_snippets(
     cache-based ``get_deployment()`` call for backward-compatibility.
     """
     if api_key_override is not None:
-        api_key = api_key_override
+        api_key = mask_api_key(api_key_override) if api_key_override.startswith("sha256:") else api_key_override
         dep_name = deployment_name_override or "ML Model Endpoint"
     else:
         dep = get_deployment(deployment_id)
@@ -223,10 +235,14 @@ print("Prediction:", response.json())"""
   return result;
 }}"""
 
+    safe_dep_name = _html.escape(dep_name, quote=True)
+    js_endpoint_url = json.dumps(endpoint_url)
+    js_api_key = json.dumps(api_key)
+
     # Embeddable HTML/JS Widget snippet
     embeddable_widget_html = f"""<!-- MLPlayground Embeddable Prediction Widget -->
 <div id="ml-prediction-widget" style="font-family: sans-serif; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; max-width: 400px;">
-  <h3 style="margin-top:0; color: #1e293b;">{dep_name}</h3>
+  <h3 style="margin-top:0; color: #1e293b;">{safe_dep_name}</h3>
   <form id="ml-widget-form">
     <div id="widget-inputs-container"></div>
     <button type="submit" style="background:#2563eb; color:#fff; border:none; padding:8px 16px; border-radius:4px; cursor:pointer; width:100%; margin-top:12px;">Predict</button>
@@ -240,9 +256,9 @@ document.getElementById('ml-widget-form').addEventListener('submit', async (e) =
   const resDiv = document.getElementById('widget-result');
   resDiv.innerText = 'Predicting...';
   try {{
-    const response = await fetch('{endpoint_url}', {{
+    const response = await fetch({js_endpoint_url}, {{
       method: 'POST',
-      headers: {{ 'Content-Type': 'application/json', 'X-API-Key': '{api_key}' }},
+      headers: {{ 'Content-Type': 'application/json', 'X-API-Key': {js_api_key} }},
       body: JSON.stringify({{ features: {{}} }})
     }});
     const data = await response.json();
@@ -383,6 +399,8 @@ def create_v6a_deployment(
     deployment_version: str = "v1.0.0",
     strategy_kwargs: Optional[Dict[str, Any]] = None,
     tags: Optional[List[str]] = None,
+    owner_id: Optional[str] = None,
+    organisation_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a V6A enterprise deployment record.
 
@@ -497,6 +515,8 @@ def create_v6a_deployment(
         "deployment_state":         "CREATED",
         "deployment_timestamp":     None,   # set when ACTIVE is first reached
         "created_by":               created_by,
+        "owner_id":                 owner_id or created_by,
+        "organisation_id":          organisation_id,
         "endpoint_id":              None,   # set after endpoint is registered
         "endpoint_name":            _ep_name,
         "endpoint_version":         ep_version,
@@ -525,6 +545,8 @@ def create_v6a_deployment(
         "authentication":   endpoint_auth.upper(),
         "status":           "PENDING",
         "created_by":       created_by,
+        "owner_id":         owner_id or created_by,
+        "organisation_id":  organisation_id,
         "tags":             tags or [],
         "description":      f"Endpoint for V6A deployment {dep_id}.",
     }
@@ -541,9 +563,8 @@ def create_v6a_deployment(
     )
     # Patch endpoint_id into stored metadata directly
     import app.ml.deployment_registry as _dreg  # noqa: PLC0415
-    meta_path = os.path.join(
-        _dreg._V6A_ROOT, dep_id, "metadata.json"
-    )
+    safe_dep_id = validate_safe_id(dep_id, "deployment_id", raise_http=False)
+    meta_path = str(resolve_safe_path(_dreg._V6A_ROOT, safe_dep_id, "metadata.json", raise_http=False))
     if os.path.exists(meta_path):
         try:
             with open(meta_path, "r", encoding="utf-8") as _fh:
@@ -1091,7 +1112,8 @@ def _patch_deployment_config(deployment_id: str, new_config: Dict[str, Any]) -> 
     """Patch deployment_configuration in metadata.json (non-atomic, best-effort)."""
     try:
         import app.ml.deployment_registry as _dreg  # noqa: PLC0415
-        meta_path = os.path.join(_dreg._V6A_ROOT, deployment_id, "metadata.json")
+        safe_dep_id = validate_safe_id(deployment_id, "deployment_id", raise_http=False)
+        meta_path = str(resolve_safe_path(_dreg._V6A_ROOT, safe_dep_id, "metadata.json", raise_http=False))
         if not os.path.exists(meta_path):
             return
         with open(meta_path, "r", encoding="utf-8") as _fh:
@@ -1114,7 +1136,8 @@ def _patch_deployment_model(
     """Update model_id / model_version in metadata.json after champion swap."""
     try:
         import app.ml.deployment_registry as _dreg  # noqa: PLC0415
-        meta_path = os.path.join(_dreg._V6A_ROOT, deployment_id, "metadata.json")
+        safe_dep_id = validate_safe_id(deployment_id, "deployment_id", raise_http=False)
+        meta_path = str(resolve_safe_path(_dreg._V6A_ROOT, safe_dep_id, "metadata.json", raise_http=False))
         if not os.path.exists(meta_path):
             return
         with open(meta_path, "r", encoding="utf-8") as _fh:

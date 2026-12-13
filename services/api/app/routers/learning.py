@@ -22,7 +22,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.dependencies import OptionalCurrentUser, get_db
+from app.core.security import extract_role_value, resolve_safe_path, validate_safe_id
+from app.dependencies import _ADMIN_ROLES, CurrentUser
 from app.services.learning_rules import (
     compute_baseline_metric,
     compute_wilson_interval,
@@ -53,17 +54,17 @@ _STUDENT_LESSON_PROGRESS: Dict[str, Dict[str, Any]] = {}
 _PILOT_SIGNALS_LOG: List[Dict[str, Any]] = []
 
 
-def _resolve_student_id(request: Request, current_user: OptionalCurrentUser) -> str:
-    """Resolve student identifier safely from auth or client headers."""
-    if current_user and getattr(current_user, "id", None):
-        return str(current_user.id)
-    if request:
-        return (
-            request.headers.get("x-user-id")
-            or request.headers.get("x-student-id")
-            or "pilot-student-01"
-        )
-    return "pilot-student-01"
+_INSTRUCTOR_ROLES: frozenset[str] = _ADMIN_ROLES | frozenset({
+    "owner",
+    "faculty",
+    "lab_coordinator",
+    "reviewer",
+})
+
+
+def _resolve_student_id(current_user: CurrentUser) -> str:
+    """Resolve authenticated student identifier strictly from JWT user identity."""
+    return str(current_user.id)
 
 
 # --- Schemas ---
@@ -138,11 +139,10 @@ async def get_lessons() -> List[LessonItem]:
 
 @router.get("/progress", response_model=LessonProgressResponse, summary="Get student lesson progress")
 async def get_student_progress(
-    request: Request,
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
 ) -> LessonProgressResponse:
-    """Retrieve list of completed lesson IDs for active student."""
-    student_id = _resolve_student_id(request, current_user)
+    """Retrieve list of completed lesson IDs for active authenticated student."""
+    student_id = _resolve_student_id(current_user)
     completed: List[str] = []
     prefix = f"{student_id}:"
     for key, val in _STUDENT_LESSON_PROGRESS.items():
@@ -159,11 +159,12 @@ async def get_student_progress(
 async def complete_lesson(
     lesson_id: str,
     payload: CompleteLessonRequest,
-    request: Request,
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
     """Complete a lesson only if the required check (knowledge question or platform state) passes."""
-    student_id = _resolve_student_id(request, current_user)
+    validate_safe_id(lesson_id, label="lesson_id")
+    student_id = _resolve_student_id(current_user)
+    org_id = str(current_user.organisation_id)
 
     # Read lessons file to get check details
     if not os.path.exists(LESSONS_FILE):
@@ -198,6 +199,7 @@ async def complete_lesson(
     now_iso = datetime.now(timezone.utc).isoformat()
     _STUDENT_LESSON_PROGRESS[key] = {
         "student_id": student_id,
+        "organisation_id": org_id,
         "lesson_id": lesson_id,
         "completed": True,
         "completed_at": now_iso,
@@ -207,6 +209,7 @@ async def complete_lesson(
     _PILOT_SIGNALS_LOG.append({
         "timestamp": now_iso,
         "student_id": student_id,
+        "organisation_id": org_id,
         "event_type": "lesson_completed",
         "lesson_id": lesson_id,
     })
@@ -220,13 +223,25 @@ async def complete_lesson(
 
 
 @router.get("/progress/instructor-summary", response_model=InstructorProgressSummary, summary="Instructor progress view (C4)")
-async def get_instructor_summary() -> InstructorProgressSummary:
-    """Read-only minimal completion counts for Classroom instructor view."""
+async def get_instructor_summary(current_user: CurrentUser) -> InstructorProgressSummary:
+    """Read-only completion counts for instructors/admins scoped to their organisation."""
+    role_val = extract_role_value(current_user.role).lower()
+    if role_val not in _INSTRUCTOR_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Instructor or administrator role required to view student progress summary.",
+        )
+
     students = set()
     counts: Dict[str, int] = {}
+    caller_org = str(current_user.organisation_id)
+    is_platform = role_val in ("platform_owner", "platform_admin")
 
     for val in _STUDENT_LESSON_PROGRESS.values():
         if val.get("completed"):
+            rec_org = val.get("organisation_id")
+            if not is_platform and rec_org is not None and rec_org != caller_org:
+                continue
             sid = val.get("student_id")
             lid = val.get("lesson_id")
             if sid:
@@ -243,16 +258,16 @@ async def get_instructor_summary() -> InstructorProgressSummary:
 @router.post("/signals", response_model=Dict[str, Any], summary="Log minimal private pilot telemetry (Part F)")
 async def log_pilot_signal(
     payload: PilotSignalRequest,
-    request: Request,
-    current_user: OptionalCurrentUser = None,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
     """Log minimal student struggle indicators without ever capturing code or dataset contents."""
-    student_id = _resolve_student_id(request, current_user)
+    student_id = _resolve_student_id(current_user)
     now_iso = datetime.now(timezone.utc).isoformat()
 
     entry = {
         "timestamp": now_iso,
         "student_id": student_id,
+        "organisation_id": str(current_user.organisation_id),
         "event_type": payload.event_type,
         "lesson_id": payload.lesson_id,
         "card_id": payload.card_id,
@@ -266,7 +281,10 @@ async def log_pilot_signal(
 
 
 @router.post("/code-lint", response_model=Dict[str, Any], summary="AST preprocessing leakage code audit (B7)")
-async def audit_code_preprocessing(payload: CodeLintRequest) -> Dict[str, Any]:
+async def audit_code_preprocessing(
+    payload: CodeLintRequest,
+    current_user: CurrentUser,
+) -> Dict[str, Any]:
     """Inspect Python code for preprocessing leakage using AST before training/submission."""
     diagnosis = detect_preprocessing_leakage_ast(payload.code)
     return diagnosis
@@ -289,8 +307,9 @@ async def get_pitfall_stories() -> List[Dict[str, Any]]:
 
 
 @router.post("/stories/{story_id}/load", response_model=Dict[str, Any], summary="Load story dataset into workspace")
-async def load_story_dataset(story_id: str) -> Dict[str, Any]:
-    """Copy a pitfall story dataset into the active uploads directory so student can profile/train immediately."""
+async def load_story_dataset(story_id: str, current_user: CurrentUser) -> Dict[str, Any]:
+    """Copy a pitfall story dataset into the tenant's uploads directory for immediate profiling."""
+    validate_safe_id(story_id, label="story_id")
     if not os.path.exists(STORIES_CATALOG_FILE):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stories catalog missing.")
 
@@ -301,12 +320,15 @@ async def load_story_dataset(story_id: str) -> Dict[str, Any]:
     if not target_story:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Story dataset '{story_id}' not found.")
 
-    src_path = os.path.join(STORIES_DIR, target_story["filename"])
+    story_filename = validate_safe_id(target_story["filename"], label="story_filename")
+    src_path = str(resolve_safe_path(STORIES_DIR, story_filename))
     if not os.path.exists(src_path):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Dataset file '{target_story['filename']}' not found.")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Dataset file '{story_filename}' not found.")
 
-    os.makedirs(PROJECT_UPLOADS_DIR, exist_ok=True)
-    dest_path = os.path.join(PROJECT_UPLOADS_DIR, target_story["filename"])
+    dest_path = str(
+        resolve_safe_path(PROJECT_UPLOADS_DIR, str(current_user.organisation_id), story_filename, create_base=True)
+    )
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     shutil.copyfile(src_path, dest_path)
 
     return {

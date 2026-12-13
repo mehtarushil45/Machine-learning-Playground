@@ -7,10 +7,13 @@ Validates that:
 4. FastAPI endpoints (/api/v1/copilot/status, /api/v1/copilot/chat) enforce schema contracts.
 """
 
+import types
+import uuid
 import pytest
 from unittest.mock import AsyncMock, patch
 from httpx import AsyncClient, ASGITransport
 
+from app.dependencies import get_current_active_user
 from app.main import app
 from app.services.copilot_service import CopilotService
 from app.config import settings
@@ -119,11 +122,30 @@ async def test_copilot_api_router_endpoints(monkeypatch):
         assert "configured" in data
         assert "provider" in data
 
-        # POST /chat
-        chat_resp = await client.post(
+        # Unauthenticated POST /chat is rejected
+        unauth_resp = await client.post(
             "/api/v1/copilot/chat",
             json={"prompt": "Explain StandardScaler vs MinMaxScaler"},
         )
+        assert unauth_resp.status_code == 401
+
+        # Authenticated POST /chat succeeds
+        fake_user = types.SimpleNamespace(
+            id=uuid.uuid4(),
+            organisation_id=uuid.uuid4(),
+            email="copilot-test@example.com",
+            role="member",
+            is_active=True,
+            is_verified=True,
+        )
+        app.dependency_overrides[get_current_active_user] = lambda: fake_user
+        try:
+            chat_resp = await client.post(
+                "/api/v1/copilot/chat",
+                json={"prompt": "Explain StandardScaler vs MinMaxScaler"},
+            )
+        finally:
+            app.dependency_overrides.pop(get_current_active_user, None)
         assert chat_resp.status_code == 200
         chat_data = chat_resp.json()
         assert "reply" in chat_data

@@ -28,13 +28,14 @@ import uuid
 from typing import Annotated, AsyncGenerator
 
 import jwt
-from fastapi import Cookie, Depends, HTTPException, Request, status
+from fastapi import Cookie, Depends, HTTPException, WebSocket, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.blacklist import get_user_token_version, is_token_blacklisted
 from app.auth.jwt import decode_access_token
+from app.core.security import extract_role_value
 from app.database import AsyncSessionLocal
 from app.models.user import User
 
@@ -59,7 +60,6 @@ _bearer_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=
 
 
 async def _resolve_token(
-    request: Request,
     bearer_token: Annotated[str | None, Depends(_bearer_scheme)] = None,
     access_token_cookie: Annotated[str | None, Cookie(alias="access_token")] = None,
 ) -> str:
@@ -68,7 +68,7 @@ async def _resolve_token(
     Cookie wins because it is httpOnly and therefore XSS-safe.
     The Authorization header is kept for non-browser clients.
     """
-    raw = access_token_cookie or bearer_token or request.query_params.get("token")
+    raw = access_token_cookie or bearer_token
     if not raw:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -79,6 +79,36 @@ async def _resolve_token(
 
 
 # ── Current user (with blacklist check) ───────────────────────────────────────
+
+async def _resolve_user_from_token(raw_token: str, db: AsyncSession) -> tuple[User | None, str]:
+    """Decode JWT, verify Redis blacklist/token version, and load User.
+
+    Returns ``(user, failure_reason)`` where failure_reason is ``""`` on success,
+    ``"revoked"`` if explicitly revoked/stale, or ``"invalid"`` otherwise.
+    """
+    try:
+        payload = decode_access_token(raw_token)
+        user_id_str: str | None = payload.get("sub")
+        if user_id_str is None:
+            return None, "invalid"
+        user_id = uuid.UUID(user_id_str)
+    except (jwt.InvalidTokenError, ValueError):
+        return None, "invalid"
+
+    if await is_token_blacklisted(raw_token):
+        return None, "revoked"
+
+    token_ver: int = payload.get("ver", 0)
+    current_ver = await get_user_token_version(str(user_id))
+    if token_ver < current_ver:
+        return None, "revoked"
+
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if user is None:
+        return None, "invalid"
+    return user, ""
+
 
 async def get_current_user(
     raw_token: Annotated[str, Depends(_resolve_token)],
@@ -92,43 +122,14 @@ async def get_current_user(
       - The token's ``ver`` claim is behind the user's current token version.
       - No user record matches the ``sub`` claim.
     """
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-    revoked_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Token has been revoked",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-
-    # ── Step 1: Verify JWT signature and expiry ───────────────────────────────
-    try:
-        payload = decode_access_token(raw_token)
-        user_id_str: str | None = payload.get("sub")
-        if user_id_str is None:
-            raise credentials_exception
-        user_id = uuid.UUID(user_id_str)
-    except (jwt.InvalidTokenError, ValueError):
-        raise credentials_exception
-
-    # ── Step 2: Redis blacklist — single token check (jti) ───────────────────
-    if await is_token_blacklisted(raw_token):
-        raise revoked_exception
-
-    # ── Step 3: Per-user bulk-revocation version check ────────────────────────
-    token_ver: int = payload.get("ver", 0)
-    current_ver = await get_user_token_version(str(user_id))
-    if token_ver < current_ver:
-        raise revoked_exception
-
-    # ── Step 4: Load user from DB ─────────────────────────────────────────────
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
+    user, reason = await _resolve_user_from_token(raw_token, db)
     if user is None:
-        raise credentials_exception
-
+        detail = "Token has been revoked" if reason == "revoked" else "Could not validate credentials"
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=detail,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return user
 
 
@@ -155,34 +156,40 @@ CurrentUser = Annotated[User, Depends(get_current_active_user)]
 
 
 async def get_current_user_optional(
-    request: Request,
     db: DBSession,
     bearer_token: Annotated[str | None, Depends(_bearer_scheme)] = None,
     access_token_cookie: Annotated[str | None, Cookie(alias="access_token")] = None,
 ) -> User | None:
     """Resolve current user if authentication token is present and valid; otherwise None."""
-    raw = access_token_cookie or bearer_token or request.query_params.get("token")
+    raw = access_token_cookie or bearer_token
     if not raw:
         return None
     try:
-        payload = decode_access_token(raw)
-        user_id_str: str | None = payload.get("sub")
-        if not user_id_str:
-            return None
-        user_id = uuid.UUID(user_id_str)
-        if await is_token_blacklisted(raw):
-            return None
-        token_ver: int = payload.get("ver", 0)
-        current_ver = await get_user_token_version(str(user_id))
-        if token_ver < current_ver:
-            return None
-        result = await db.execute(select(User).where(User.id == user_id))
-        user = result.scalar_one_or_none()
-        if user and not user.is_active:
-            return None
-        return user
+        user, _ = await _resolve_user_from_token(raw, db)
+        if user and user.is_active and getattr(user, "is_verified", True):
+            return user
+        return None
     except Exception:
         return None
+
+
+async def get_websocket_user(websocket: WebSocket) -> User | None:
+    """Authenticate a WebSocket connection using the access_token cookie or Bearer header."""
+    raw_token = websocket.cookies.get("access_token")
+    if not raw_token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.startswith("Bearer "):
+            raw_token = auth_header[7:].strip() or None
+    if not raw_token:
+        return None
+    try:
+        async with AsyncSessionLocal() as db:
+            user, _ = await _resolve_user_from_token(raw_token, db)
+            if user and user.is_active and getattr(user, "is_verified", True):
+                return user
+    except Exception:
+        return None
+    return None
 
 
 OptionalCurrentUser = Annotated[User | None, Depends(get_current_user_optional)]
@@ -206,7 +213,7 @@ async def get_admin_user(
     Raises HTTP 403 (Forbidden) for any non-admin role, so that even
     authenticated regular/learner/member users cannot reach admin routes.
     """
-    if not current_user.role or current_user.role.value not in _ADMIN_ROLES:
+    if extract_role_value(current_user.role) not in _ADMIN_ROLES:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Administrator access required.",

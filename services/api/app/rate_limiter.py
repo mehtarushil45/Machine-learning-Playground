@@ -15,9 +15,9 @@ from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
 
 from app.config import settings
+from app.core.security import get_trusted_client_ip
 
 logger = logging.getLogger("apex_ml.rate_limiter")
 
@@ -49,8 +49,8 @@ def get_jwt_sub_or_ip(request: Request) -> str:
         except Exception:
             pass
 
-    # 3. Fall back to client IP address
-    return f"ip:{get_remote_address(request)}"
+    # 3. Fall back to trusted client IP address
+    return f"ip:{get_trusted_client_ip(request, settings.trusted_proxy_list)}"
 
 
 # Initialize SlowAPI Limiter with JWT key function

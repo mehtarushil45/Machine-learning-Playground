@@ -39,6 +39,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import uuid
 
+from app.core.security import resolve_safe_path, validate_safe_id
+
 logger = logging.getLogger("apex_ml.experiment_tracker")
 
 # ---------------------------------------------------------------------------
@@ -54,7 +56,8 @@ _EXPERIMENTS_ROOT = os.path.abspath(
 # ---------------------------------------------------------------------------
 
 def _experiment_dir(experiment_id: str) -> str:
-    return os.path.join(_EXPERIMENTS_ROOT, experiment_id)
+    safe_id = validate_safe_id(experiment_id, "experiment_id", raise_http=False)
+    return str(resolve_safe_path(_EXPERIMENTS_ROOT, safe_id, raise_http=False))
 
 
 def _write_json_atomic(path: str, data: Dict[str, Any]) -> None:

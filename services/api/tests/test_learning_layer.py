@@ -11,9 +11,10 @@ Validates:
 - Pitfall datasets catalog and loading
 """
 
+import types
+import uuid
 from typing import Any, cast
 import pytest
-from fastapi import Request
 from app.services.learning_rules import (
     compute_baseline_metric,
     compute_cramers_v_from_contingency,
@@ -214,17 +215,28 @@ async def test_guided_lessons_content_and_citations():
 @pytest.mark.asyncio
 async def test_lesson_check_enforcement():
     """Verify lessons cannot be skipped or completed with wrong answers or fake checks."""
-    class DummyRequest:
-        headers = {"x-student-id": "test-student-42"}
-
-    req = cast(Request, cast(Any, DummyRequest()))
+    org_id = uuid.uuid4()
+    student_user = cast(Any, types.SimpleNamespace(
+        id=uuid.uuid4(),
+        organisation_id=org_id,
+        role="member",
+        is_active=True,
+        is_verified=True,
+    ))
+    faculty_user = cast(Any, types.SimpleNamespace(
+        id=uuid.uuid4(),
+        organisation_id=org_id,
+        role="faculty",
+        is_active=True,
+        is_verified=True,
+    ))
 
     # 1. Knowledge check: wrong option must be rejected
     with pytest.raises(HTTPException) as exc_info:
         await complete_lesson(
             lesson_id="lesson-02-missing-identifiers",
             payload=CompleteLessonRequest(selected_option=0),
-            request=req,
+            current_user=student_user,
         )
     assert exc_info.value.status_code == 400
     assert "Incorrect answer" in exc_info.value.detail
@@ -233,7 +245,7 @@ async def test_lesson_check_enforcement():
     res = await complete_lesson(
         lesson_id="lesson-02-missing-identifiers",
         payload=CompleteLessonRequest(selected_option=1),
-        request=req,
+        current_user=student_user,
     )
     assert res["status"] == "success"
 
@@ -242,7 +254,7 @@ async def test_lesson_check_enforcement():
         await complete_lesson(
             lesson_id="lesson-01-read-data",
             payload=CompleteLessonRequest(platform_state_evidence={"verified": False}),
-            request=req,
+            current_user=student_user,
         )
     assert exc_info2.value.status_code == 400
     assert "Platform task verification requirement not satisfied" in exc_info2.value.detail
@@ -251,17 +263,22 @@ async def test_lesson_check_enforcement():
     res_platform = await complete_lesson(
         lesson_id="lesson-01-read-data",
         payload=CompleteLessonRequest(platform_state_evidence={"verified": True, "dataset_id": "test.csv"}),
-        request=req,
+        current_user=student_user,
     )
     assert res_platform["status"] == "success"
 
     # 5. Verify progress retrieval
-    prog = await get_student_progress(request=req)
+    prog = await get_student_progress(current_user=student_user)
     assert "lesson-01-read-data" in prog.completed_lessons
     assert "lesson-02-missing-identifiers" in prog.completed_lessons
 
-    # 6. Instructor summary reflects completion counts
-    summary = await get_instructor_summary()
+    # 6. Non-instructor cannot view instructor summary
+    with pytest.raises(HTTPException) as forbidden_exc:
+        await get_instructor_summary(current_user=student_user)
+    assert forbidden_exc.value.status_code == 403
+
+    # 7. Instructor summary reflects completion counts
+    summary = await get_instructor_summary(current_user=faculty_user)
     assert summary.total_students_active >= 1
     assert summary.lesson_completion_counts.get("lesson-01-read-data", 0) >= 1
 
@@ -302,10 +319,13 @@ async def test_pitfall_stories_catalog():
 @pytest.mark.asyncio
 async def test_pilot_signals_logging():
     """Verify private telemetry logging accepts allowed events and never logs code/data."""
-    class DummyRequest:
-        headers = {"x-student-id": "pilot-user-99"}
-
-    req = cast(Request, cast(Any, DummyRequest()))
+    user = cast(Any, types.SimpleNamespace(
+        id=uuid.uuid4(),
+        organisation_id=uuid.uuid4(),
+        role="member",
+        is_active=True,
+        is_verified=True,
+    ))
     sig_res = await log_pilot_signal(
         payload=PilotSignalRequest(
             event_type="card_shown",
@@ -313,6 +333,6 @@ async def test_pilot_signals_logging():
             context_page="/datasets",
             learning_mode_enabled=True,
         ),
-        request=req,
+        current_user=user,
     )
     assert sig_res["status"] == "recorded"

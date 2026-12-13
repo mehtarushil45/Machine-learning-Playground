@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 from app.config import settings
+from app.core.security import resolve_safe_path, validate_safe_id
 from app.schemas.studio import DSLDiff, DSLDocument, DSLVersionEntry
 
 _HISTORY_DIR = os.path.join(settings.upload_dir, "admin", "studio", "history")
@@ -22,7 +23,8 @@ def _ensure_dir() -> None:
 
 def _history_file(dsl_id: str) -> str:
     _ensure_dir()
-    return os.path.join(_HISTORY_DIR, f"{dsl_id}.jsonl")
+    safe_id = validate_safe_id(dsl_id, "dsl_id", raise_http=False)
+    return str(resolve_safe_path(_HISTORY_DIR, f"{safe_id}.jsonl", raise_http=False))
 
 
 def snapshot_version(doc: DSLDocument, message: Optional[str] = None) -> DSLVersionEntry:

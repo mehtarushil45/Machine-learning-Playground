@@ -66,15 +66,51 @@ from app.ml.model_governance import (
 
 from app.ml.algorithm_factory import ALGORITHM_REGISTRY
 
-from app.dependencies import get_current_user
+from app.core.security import extract_role_value, validate_safe_id
+from app.dependencies import _ADMIN_ROLES, CurrentUser, get_current_active_user
+from app.ml.resource_ownership import get_ownership
 
 logger = logging.getLogger("apex_ml.router.models")
 
 router = APIRouter(
     prefix="/models",
     tags=["Models"],
-    dependencies=[Depends(get_current_user)],  # ← all model endpoints require auth
+    dependencies=[Depends(get_current_active_user)],
 )
+
+
+def _is_model_visible(meta: Optional[Dict[str, Any]], current_user: CurrentUser) -> bool:
+    """Return True if *meta* belongs to the caller's tenant (or is unscoped legacy)."""
+    if meta is None:
+        return False
+    role_val = extract_role_value(getattr(current_user, "role", None)).lower()
+    if role_val in ("platform_owner", "platform_admin"):
+        return True
+    caller_org = str(current_user.organisation_id)
+    rec_org = meta.get("organisation_id")
+    if rec_org and str(rec_org) != caller_org:
+        return False
+    own = get_ownership("model", str(meta.get("model_id", ""))) if meta.get("model_id") else None
+    if own and own.get("org_id") and str(own["org_id"]) != caller_org:
+        return False
+    return True
+
+
+def _assert_model_access(meta: Dict[str, Any], current_user: CurrentUser) -> None:
+    if not _is_model_visible(meta, current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: model belongs to another organisation.",
+        )
+
+
+def _assert_model_write_role(current_user: CurrentUser) -> None:
+    role_val = extract_role_value(getattr(current_user, "role", None)).lower()
+    if role_val in ("viewer", "learner"):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Role '{role_val}' does not have permission to modify models.",
+        )
 
 
 @router.get("/algorithms", summary="List supported ML algorithms grouped by task")
@@ -108,6 +144,7 @@ class DemoteRequest(BaseModel):
 
 @router.get("", summary="List registered model versions")
 def list_registered_models(
+    current_user: CurrentUser,
     status: Optional[str] = Query(None, description="Filter by status: ACTIVE, ARCHIVED, DEPRECATED"),
     algorithm: Optional[str] = Query(None, description="Case-insensitive algorithm name filter"),
     dataset_id: Optional[str] = Query(None, description="Exact dataset_id filter"),
@@ -116,55 +153,63 @@ def list_registered_models(
     offset: int = Query(0, ge=0),
 ) -> Dict[str, Any]:
     """Return a paginated list of model index summaries with optional filters."""
-    models = list_models(
+    all_models = list_models(
         status=status,
         algorithm=algorithm,
         dataset_id=dataset_id,
         problem_type=problem_type,
-        limit=limit,
-        offset=offset,
+        limit=500,
+        offset=0,
     )
+    visible = [m for m in all_models if _is_model_visible(m, current_user)]
+    page = visible[offset : offset + limit]
     return {
-        "total": len(models),
+        "total": len(visible),
         "offset": offset,
         "limit": limit,
-        "models": models,
+        "models": page,
     }
 
 
 @router.get("/families", summary="List model version families")
-def list_model_families() -> Dict[str, Any]:
-    """Return all model version families tracked by the V5A Version Manager.
-
-    Each family represents a unique (algorithm, dataset_id) pair and carries
-    the semantic version history and current promoted version.
-    """
+def list_model_families(current_user: CurrentUser) -> Dict[str, Any]:
+    """Return all model version families tracked by the V5A Version Manager."""
     families = list_families()
-    return {"total": len(families), "families": families}
+    visible_families = []
+    for fam in families:
+        champ_id = fam.get("champion_model_id")
+        meta = get_model_by_id(champ_id) if champ_id else None
+        if meta is None or _is_model_visible(meta, current_user):
+            visible_families.append(fam)
+    return {"total": len(visible_families), "families": visible_families}
 
 
 @router.get("/{model_id}", summary="Get full model metadata")
-def get_model(model_id: str) -> Dict[str, Any]:
+def get_model(model_id: str, current_user: CurrentUser) -> Dict[str, Any]:
     """Return the full metadata record for a specific model version."""
+    validate_safe_id(model_id, label="model_id")
     meta = get_model_by_id(model_id)
     if meta is None:
         raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
+    _assert_model_access(meta, current_user)
     return meta
 
 
 @router.get("/{model_id}/lineage", summary="Get model lineage record")
-def get_model_lineage(model_id: str) -> Dict[str, Any]:
-    """Return the complete V5A lineage provenance record for a model version.
-
-    Lineage captures: dataset provenance, validation context, experiment,
-    job, hyperparameters, feature set, metrics, and CV summary.
-    """
+def get_model_lineage(model_id: str, current_user: CurrentUser) -> Dict[str, Any]:
+    """Return the complete V5A lineage provenance record for a model version."""
+    validate_safe_id(model_id, label="model_id")
+    meta = get_model_by_id(model_id)
+    if meta is not None:
+        _assert_model_access(meta, current_user)
     lineage = get_lineage(model_id)
     if lineage is None:
         raise HTTPException(
             status_code=404,
             detail=f"Lineage record for model '{model_id}' not found.",
         )
+    if meta is None and lineage.get("organisation_id") and str(lineage.get("organisation_id")) != str(current_user.organisation_id):
+        raise HTTPException(status_code=403, detail="Access denied: model belongs to another organisation.")
     return lineage
 
 
@@ -174,13 +219,15 @@ def get_model_lineage(model_id: str) -> Dict[str, Any]:
 
 @router.get("/lineage/all", summary="List all lineage records")
 def list_all_lineage(
+    current_user: CurrentUser,
     dataset_id: Optional[str] = Query(None),
     algorithm: Optional[str] = Query(None),
     limit: int = Query(100, ge=1, le=500),
 ) -> Dict[str, Any]:
     """Return all V5A lineage records with optional filters."""
-    records = list_lineage(dataset_id=dataset_id, algorithm=algorithm, limit=limit)
-    return {"total": len(records), "lineage": records}
+    records = list_lineage(dataset_id=dataset_id, algorithm=algorithm, limit=500)
+    visible = [r for r in records if _is_model_visible(r, current_user)][:limit]
+    return {"total": len(visible), "lineage": visible}
 
 
 # ---------------------------------------------------------------------------
@@ -188,8 +235,14 @@ def list_all_lineage(
 # ---------------------------------------------------------------------------
 
 @router.post("/{model_id}/archive", summary="Archive a model version")
-def archive_model_version(model_id: str, body: ArchiveRequest) -> Dict[str, Any]:
+def archive_model_version(model_id: str, body: ArchiveRequest, current_user: CurrentUser) -> Dict[str, Any]:
     """Transition a model to ARCHIVED status."""
+    validate_safe_id(model_id, label="model_id")
+    _assert_model_write_role(current_user)
+    meta = get_model_by_id(model_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
+    _assert_model_access(meta, current_user)
     try:
         return archive_model(model_id, reason=body.reason)
     except KeyError:
@@ -199,8 +252,14 @@ def archive_model_version(model_id: str, body: ArchiveRequest) -> Dict[str, Any]
 
 
 @router.post("/{model_id}/restore", summary="Restore an archived model")
-def restore_model_version(model_id: str) -> Dict[str, Any]:
+def restore_model_version(model_id: str, current_user: CurrentUser) -> Dict[str, Any]:
     """Restore an ARCHIVED model back to ACTIVE status."""
+    validate_safe_id(model_id, label="model_id")
+    _assert_model_write_role(current_user)
+    meta = get_model_by_id(model_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
+    _assert_model_access(meta, current_user)
     try:
         return restore_model(model_id)
     except KeyError:
@@ -210,8 +269,14 @@ def restore_model_version(model_id: str) -> Dict[str, Any]:
 
 
 @router.post("/{model_id}/promote", summary="Promote a model to canonical ACTIVE")
-def promote_model_version(model_id: str) -> Dict[str, Any]:
+def promote_model_version(model_id: str, current_user: CurrentUser) -> Dict[str, Any]:
     """Promote a model. All other ACTIVE models for the same (algorithm, dataset_id) are auto-demoted."""
+    validate_safe_id(model_id, label="model_id")
+    _assert_model_write_role(current_user)
+    meta = get_model_by_id(model_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
+    _assert_model_access(meta, current_user)
     try:
         return promote_model(model_id)
     except KeyError:
@@ -219,8 +284,14 @@ def promote_model_version(model_id: str) -> Dict[str, Any]:
 
 
 @router.post("/{model_id}/deprecate", summary="Deprecate a model version")
-def deprecate_model_version(model_id: str) -> Dict[str, Any]:
+def deprecate_model_version(model_id: str, current_user: CurrentUser) -> Dict[str, Any]:
     """Transition a model to DEPRECATED status."""
+    validate_safe_id(model_id, label="model_id")
+    _assert_model_write_role(current_user)
+    meta = get_model_by_id(model_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
+    _assert_model_access(meta, current_user)
     try:
         return demote_model(model_id, new_status="DEPRECATED")
     except KeyError:
@@ -230,12 +301,14 @@ def deprecate_model_version(model_id: str) -> Dict[str, Any]:
 
 
 @router.delete("/{model_id}", summary="Delete an archived or deprecated model")
-def delete_model_version(model_id: str) -> Dict[str, Any]:
-    """Permanently delete a model registry entry.
-
-    Only ARCHIVED or DEPRECATED models can be deleted.
-    The model binary artifact is NOT removed — use the artifact manager.
-    """
+def delete_model_version(model_id: str, current_user: CurrentUser) -> Dict[str, Any]:
+    """Permanently delete a model registry entry."""
+    validate_safe_id(model_id, label="model_id")
+    _assert_model_write_role(current_user)
+    meta = get_model_by_id(model_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail=f"Model '{model_id}' not found.")
+    _assert_model_access(meta, current_user)
     try:
         deleted = delete_model(model_id)
     except ValueError as exc:
@@ -272,12 +345,8 @@ class RollbackRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 @router.get("/families/{family_key}/champion", summary="Get current champion model for a family")
-def get_family_champion(family_key: str) -> Dict[str, Any]:
-    """Return the current Champion model ID for a model family.
-
-    The Champion is the single model within the family that is currently
-    promoted as the preferred production version.
-    """
+def get_family_champion(family_key: str, current_user: CurrentUser) -> Dict[str, Any]:
+    """Return the current Champion model ID for a model family."""
     fam = get_family_by_key(family_key)
     if fam is None:
         raise HTTPException(
@@ -288,21 +357,18 @@ def get_family_champion(family_key: str) -> Dict[str, Any]:
     champion_meta: Optional[Dict[str, Any]] = None
     if champion_id:
         champion_meta = get_model_by_id(champion_id)
+        if champion_meta is not None:
+            _assert_model_access(champion_meta, current_user)
     return {
-        "family_key":      family_key,
+        "family_key": family_key,
         "champion_model_id": champion_id,
         "champion_metadata": champion_meta,
     }
 
 
 @router.get("/families/{family_key}/challengers", summary="Get challenger models for a family")
-def get_family_challengers(family_key: str) -> Dict[str, Any]:
-    """Return all Challenger model IDs for a model family.
-
-    Challengers are models that are registered in the same family but are not
-    the current Champion. They can be promoted to Champion via the rollback
-    or promote endpoints.
-    """
+def get_family_challengers(family_key: str, current_user: CurrentUser) -> Dict[str, Any]:
+    """Return all Challenger model IDs for a model family."""
     fam = get_family_by_key(family_key)
     if fam is None:
         raise HTTPException(
@@ -312,13 +378,13 @@ def get_family_challengers(family_key: str) -> Dict[str, Any]:
     challenger_ids: List[str] = fam.get("challenger_model_ids", [])
     challenger_meta: List[Dict[str, Any]] = [
         m for mid in challenger_ids
-        if (m := get_model_by_id(mid)) is not None
+        if (m := get_model_by_id(mid)) is not None and _is_model_visible(m, current_user)
     ]
     return {
-        "family_key":       family_key,
-        "challenger_count": len(challenger_ids),
-        "challenger_ids":   challenger_ids,
-        "challengers":      challenger_meta,
+        "family_key": family_key,
+        "challenger_count": len(challenger_meta),
+        "challenger_ids": [m["model_id"] for m in challenger_meta if "model_id" in m],
+        "challengers": challenger_meta,
     }
 
 
@@ -326,18 +392,12 @@ def get_family_challengers(family_key: str) -> Dict[str, Any]:
 def rollback_to_version(
     family_key: str,
     body: RollbackRequest,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
-    """Roll back to a specific model version within a family.
-
-    Rollback:
-    - Updates the Champion pointer to ``target_model_id``.
-    - Appends a ROLLED_BACK event to the target model's governance event log.
-    - Appends a DEPRECATED event to the previous champion's governance event log.
-    - Appends a rollback event to the family's ``rollback_history``.
-    - Preserves all lineage, version history, and previous governance events.
-    - Never deletes any models.
-    """
-    target_model_id: str = body.target_model_id.strip()
+    """Roll back to a specific model version within a family."""
+    _assert_model_write_role(current_user)
+    actor_id = str(current_user.id)
+    target_model_id: str = validate_safe_id(body.target_model_id, label="target_model_id")
 
     # Resolve family
     fam = get_family_by_key(family_key)
@@ -347,13 +407,14 @@ def rollback_to_version(
             detail=f"Model family '{family_key}' not found.",
         )
 
-    # Verify target model exists
+    # Verify target model exists and belongs to caller's org
     target_meta = get_model_by_id(target_model_id)
     if target_meta is None:
         raise HTTPException(
             status_code=404,
             detail=f"Target model '{target_model_id}' not found in registry.",
         )
+    _assert_model_access(target_meta, current_user)
 
     # Verify target model belongs to this family
     if target_meta.get("model_family", "") != family_key:
@@ -379,7 +440,7 @@ def rollback_to_version(
     # 1. Update champion pointer
     set_champion(
         algorithm, dataset_id, target_model_id,
-        performed_by=body.performed_by,
+        performed_by=actor_id,
         reason=body.reason or f"Rollback to {target_model_id}.",
     )
 
@@ -387,7 +448,7 @@ def rollback_to_version(
     try:
         rollback_governance(
             model_id=target_model_id,
-            performed_by=body.performed_by,
+            performed_by=actor_id,
             reason=body.reason or f"Rolled back to this version from {current_champion_id}.",
         )
     except Exception as exc:
@@ -398,7 +459,7 @@ def rollback_to_version(
         try:
             deprecate_governance(
                 model_id=current_champion_id,
-                performed_by=body.performed_by,
+                performed_by=actor_id,
                 reason=(
                     body.reason
                     or f"Superseded by rollback to {target_model_id}."
@@ -413,50 +474,51 @@ def rollback_to_version(
             algorithm, dataset_id,
             from_model_id=current_champion_id or "",
             to_model_id=target_model_id,
-            performed_by=body.performed_by,
+            performed_by=actor_id,
             reason=body.reason,
         )
     except Exception as exc:
         logger.warning("Record rollback event failed (non-blocking): %s", exc)
 
     return {
-        "success":           True,
-        "family_key":        family_key,
+        "success": True,
+        "family_key": family_key,
         "previous_champion": current_champion_id,
-        "new_champion":      target_model_id,
-        "performed_by":      body.performed_by,
-        "reason":            body.reason,
+        "new_champion": target_model_id,
+        "performed_by": actor_id,
+        "reason": body.reason,
     }
 
 
 @router.get("/families/{family_key}/rollback-history", summary="Get rollback history for a family")
-def get_rollback_history(family_key: str) -> Dict[str, Any]:
-    """Return the complete rollback event audit log for a model family.
-
-    Each event records: event_id, timestamp, from_model_id, to_model_id,
-    performed_by, and reason.
-    """
+def get_rollback_history(family_key: str, current_user: CurrentUser) -> Dict[str, Any]:
+    """Return the complete rollback event audit log for a model family."""
     fam = get_family_by_key(family_key)
     if fam is None:
         raise HTTPException(
             status_code=404,
             detail=f"Model family '{family_key}' not found.",
         )
+    champ_id = fam.get("champion_model_id")
+    if champ_id:
+        meta = get_model_by_id(champ_id)
+        if meta is not None:
+            _assert_model_access(meta, current_user)
     history = fam.get("rollback_history", [])
     return {
-        "family_key":      family_key,
-        "rollback_count":  len(history),
+        "family_key": family_key,
+        "rollback_count": len(history),
         "rollback_history": history,
     }
 
 
 @router.get("/{model_id}/governance", summary="Get full governance record and event log")
-def get_model_governance(model_id: str) -> Dict[str, Any]:
-    """Return the full V5B governance record for a model version.
-
-    Includes: current lifecycle state, immutable governance event log,
-    deployment readiness report, and model card.
-    """
+def get_model_governance(model_id: str, current_user: CurrentUser) -> Dict[str, Any]:
+    """Return the full V5B governance record for a model version."""
+    validate_safe_id(model_id, label="model_id")
+    meta = get_model_by_id(model_id)
+    if meta is not None:
+        _assert_model_access(meta, current_user)
     gov = get_governance(model_id)
     if gov is None:
         raise HTTPException(
@@ -473,25 +535,19 @@ def get_model_governance(model_id: str) -> Dict[str, Any]:
 def governance_transition(
     model_id: str,
     body: TransitionRequest,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
-    """Apply a validated lifecycle state transition.
-
-    Appends a structured immutable event to the governance event log.
-    Invalid transitions are rejected with HTTP 409.
-
-    Valid state machine::
-
-        REGISTERED → VALIDATED → CANDIDATE → STAGING → PRODUCTION
-                         ↓                                    ↓
-                     DEPRECATED ←──────────────────────── DEPRECATED
-                         ↓
-                     ARCHIVED
-    """
+    """Apply a validated lifecycle state transition."""
+    validate_safe_id(model_id, label="model_id")
+    _assert_model_write_role(current_user)
+    meta = get_model_by_id(model_id)
+    if meta is not None:
+        _assert_model_access(meta, current_user)
     try:
         gov = transition_state(
             model_id=model_id,
             target_state=body.target_state,
-            performed_by=body.performed_by,
+            performed_by=str(current_user.id),
             reason=body.reason,
         )
     except KeyError:
@@ -505,8 +561,12 @@ def governance_transition(
 
 
 @router.get("/{model_id}/governance/transitions", summary="Get valid next lifecycle transitions")
-def get_governance_transitions(model_id: str) -> Dict[str, Any]:
+def get_governance_transitions(model_id: str, current_user: CurrentUser) -> Dict[str, Any]:
     """Return the list of valid target states from the model's current state."""
+    validate_safe_id(model_id, label="model_id")
+    meta = get_model_by_id(model_id)
+    if meta is not None:
+        _assert_model_access(meta, current_user)
     try:
         valid = get_valid_transitions(model_id)
     except KeyError:
@@ -516,26 +576,21 @@ def get_governance_transitions(model_id: str) -> Dict[str, Any]:
         )
     gov = get_governance(model_id) or {}
     return {
-        "model_id":       model_id,
-        "current_state":  gov.get("current_state"),
+        "model_id": model_id,
+        "current_state": gov.get("current_state"),
         "valid_transitions": valid,
     }
 
 
 @router.get("/{model_id}/readiness", summary="Get deployment readiness report")
-def get_model_readiness(model_id: str) -> Dict[str, Any]:
-    """Return the Deployment Readiness Report for a model.
-
-    The report includes six weighted checks, an overall readiness score (0-100),
-    a risk level (LOW/MEDIUM/HIGH), and the V5B Decision Summary
-    (deployment_decision, reasons, warnings).
-
-    This report is advisory only. It does not affect model registration.
-    """
+def get_model_readiness(model_id: str, current_user: CurrentUser) -> Dict[str, Any]:
+    """Return the Deployment Readiness Report for a model."""
+    validate_safe_id(model_id, label="model_id")
+    meta = get_model_by_id(model_id)
+    if meta is not None:
+        _assert_model_access(meta, current_user)
     gov = get_governance(model_id)
     if gov is None:
-        # Fallback: generate on-the-fly from registry + lineage
-        meta = get_model_by_id(model_id)
         if meta is None:
             raise HTTPException(
                 status_code=404,
@@ -560,18 +615,14 @@ def get_model_readiness(model_id: str) -> Dict[str, Any]:
 
 
 @router.get("/{model_id}/card", summary="Get model card")
-def get_model_card(model_id: str) -> Dict[str, Any]:
-    """Return the auto-generated Model Card for a model version.
-
-    The card contains: model identity, algorithm, dataset provenance,
-    validation score, metrics, hyperparameters, feature set,
-    training timestamp, created_by, lifecycle state,
-    champion/challenger status, and deployment readiness summary.
-    """
+def get_model_card(model_id: str, current_user: CurrentUser) -> Dict[str, Any]:
+    """Return the auto-generated Model Card for a model version."""
+    validate_safe_id(model_id, label="model_id")
+    meta = get_model_by_id(model_id)
+    if meta is not None:
+        _assert_model_access(meta, current_user)
     gov = get_governance(model_id)
     if gov is None:
-        # Fallback: generate on-the-fly
-        meta = get_model_by_id(model_id)
         if meta is None:
             raise HTTPException(
                 status_code=404, detail=f"Model '{model_id}' not found."

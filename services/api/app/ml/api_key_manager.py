@@ -172,27 +172,28 @@ async def revoke_api_key(
     db: AsyncSession,
     key_id: str,
     revoked_by: str,
+    *,
+    org_id: Optional[str] = None,
+    is_admin: bool = False,
 ) -> dict:
-    """Revoke an API key permanently.
-
-    Args:
-        db: Async DB session.
-        key_id: UUID of the key to revoke.
-        revoked_by: User ID performing the revocation.
-
-    Returns:
-        Updated key record (without key_hash).
-
-    Raises:
-        KeyError: If key not found.
-    """
+    """Revoke an API key permanently (enforcing owner/org boundary)."""
     from app.models.api_key import ApiKey
     import uuid
 
-    result = await db.execute(select(ApiKey).where(ApiKey.id == uuid.UUID(key_id)))
+    try:
+        key_uuid = uuid.UUID(key_id)
+    except ValueError as exc:
+        raise ValueError(f"Invalid API key ID '{key_id}'") from exc
+
+    result = await db.execute(select(ApiKey).where(ApiKey.id == key_uuid))
     api_key = result.scalar_one_or_none()
     if api_key is None:
         raise KeyError(f"API key '{key_id}' not found")
+
+    is_owner = str(api_key.user_id) == str(revoked_by)
+    same_org_admin = is_admin and org_id is not None and str(api_key.organisation_id) == str(org_id)
+    if not (is_owner or same_org_admin):
+        raise PermissionError("You do not have permission to revoke this API key.")
 
     api_key.revoked = True
     api_key.revoked_at = _utc_now()
@@ -246,24 +247,28 @@ async def rotate_api_key(
     db: AsyncSession,
     key_id: str,
     rotated_by: str,
+    *,
+    org_id: Optional[str] = None,
+    is_admin: bool = False,
 ) -> dict:
-    """Revoke the existing key and create a replacement with the same config.
-
-    Args:
-        db: Async DB session.
-        key_id: UUID of the key to rotate.
-        rotated_by: User ID performing the rotation.
-
-    Returns:
-        New key record with ``raw_key`` (present ONCE).
-    """
+    """Revoke the existing key and create a replacement (enforcing owner/org boundary)."""
     from app.models.api_key import ApiKey
     import uuid
 
-    result = await db.execute(select(ApiKey).where(ApiKey.id == uuid.UUID(key_id)))
+    try:
+        key_uuid = uuid.UUID(key_id)
+    except ValueError as exc:
+        raise ValueError(f"Invalid API key ID '{key_id}'") from exc
+
+    result = await db.execute(select(ApiKey).where(ApiKey.id == key_uuid))
     old_key = result.scalar_one_or_none()
     if old_key is None:
         raise KeyError(f"API key '{key_id}' not found")
+
+    is_owner = str(old_key.user_id) == str(rotated_by)
+    same_org_admin = is_admin and org_id is not None and str(old_key.organisation_id) == str(org_id)
+    if not (is_owner or same_org_admin):
+        raise PermissionError("You do not have permission to rotate this API key.")
 
     # Revoke old
     old_key.revoked = True

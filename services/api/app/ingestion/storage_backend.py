@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Iterable, Protocol, runtime_checkable
 
 from app.config import settings
+from app.core.security import resolve_safe_path, validate_safe_id
 
 
 # ---------------------------------------------------------------------------
@@ -250,10 +251,16 @@ class LocalFileSystemBackend:
         filename: str,
         organisation_id: str | None = None,
     ) -> str:
-        """Construct ``<base_dir>/[<organisation_id>/]<dataset_id>_<filename>``."""
+        """Construct ``<base_dir>/[<organisation_id>/]<dataset_id>_<filename>`` with traversal containment."""
+        safe_ds = validate_safe_id(dataset_id, "dataset_id", raise_http=False)
+        clean_filename = os.path.basename((filename or "").replace("\\", "/").strip())
+        if not clean_filename or clean_filename in (".", "..") or ".." in clean_filename or "\x00" in clean_filename:
+            raise ValueError(f"Unsafe dataset filename: {filename!r}")
+
         if organisation_id:
-            return os.path.join(self._base_dir, organisation_id, f"{dataset_id}_{filename}")
-        return os.path.join(self._base_dir, f"{dataset_id}_{filename}")
+            safe_org = validate_safe_id(str(organisation_id), "organisation_id", raise_http=False)
+            return str(resolve_safe_path(self._base_dir, safe_org, f"{safe_ds}_{clean_filename}", raise_http=False))
+        return str(resolve_safe_path(self._base_dir, f"{safe_ds}_{clean_filename}", raise_http=False))
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"LocalFileSystemBackend(base_dir={self._base_dir!r})"

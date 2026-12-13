@@ -8,18 +8,17 @@ Provides:
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
-from app.dependencies import get_current_user_optional
-from app.models.user import User
+from app.dependencies import CurrentUser
 from app.services.copilot_service import CopilotService
 
 router = APIRouter(prefix="/copilot", tags=["AI Copilot"])
 
 
 class CopilotChatRequest(BaseModel):
-    prompt: str = Field(..., description="User question or coding prompt")
+    prompt: str = Field(..., min_length=1, max_length=20000, description="User question or coding prompt")
     code: Optional[str] = Field(None, description="Active Python code in editor")
     code_context: Optional[str] = Field(None, description="Active Python code in editor (alias)")
     dataset_name: Optional[str] = Field(None, description="Currently loaded dataset name")
@@ -54,7 +53,7 @@ async def get_copilot_status() -> CopilotStatusResponse:
 @router.post("/chat", response_model=CopilotChatResponse, summary="Send query to AI Copilot")
 async def chat_with_copilot(
     payload: CopilotChatRequest,
-    current_user: Optional[User] = Depends(get_current_user_optional),
+    current_user: CurrentUser,
 ) -> CopilotChatResponse:
     """Generate real-time AI response with dynamic code & dataset context."""
     active_code = payload.code if payload.code is not None else payload.code_context

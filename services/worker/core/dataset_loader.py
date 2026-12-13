@@ -31,11 +31,15 @@ def _read_dataframe_from_path(file_path: str) -> pd.DataFrame:
     return pd.read_csv(file_path)
 
 
-def find_dataset_path(dataset_id: str) -> str:
+def find_dataset_path(
+    dataset_id: str,
+    organisation_id: Optional[str | uuid.UUID] = None,
+) -> str:
     """Find CSV or Parquet file path in uploads directory or storage backend corresponding to dataset_id.
 
-    Searches storage backend (MinIO / S3) first for uploaded datasets, database dataset records,
-    and root upload directories (excluding execution sandboxes, workspaces, and hidden benchmarks).
+    Searches storage backend (MinIO / S3) and upload directories strictly scoped to
+    *organisation_id* when provided (plus shared curated ``pitfalls`` demos), never
+    leaking files belonging to other organisations.
 
     Raises:
         FileNotFoundError: If no matching CSV or Parquet dataset file is found for dataset_id.
@@ -44,9 +48,18 @@ def find_dataset_path(dataset_id: str) -> str:
         raise FileNotFoundError("Empty dataset_id provided to find_dataset_path.")
 
     target = dataset_id.strip()
+    org_str = str(organisation_id).strip() if organisation_id else None
 
-    # 1. Direct path check
-    if os.path.exists(target) and any(target.lower().endswith(ext) for ext in VALID_DATASET_EXTENSIONS):
+    # Reject explicit traversal payloads cleanly
+    if "\x00" in target or (".." in target.replace("\\", "/").split("/")):
+        raise FileNotFoundError(f"Unsafe dataset_id rejected: {dataset_id!r}")
+
+    # 1. Direct path check (allowed only when unscoped local path is explicitly passed in non-tenant callers)
+    if (
+        org_str is None
+        and os.path.exists(target)
+        and any(target.lower().endswith(ext) for ext in VALID_DATASET_EXTENSIONS)
+    ):
         return os.path.abspath(target)
 
     # 2. Gather candidate upload roots (local disk lookup is sub-millisecond)
@@ -68,27 +81,45 @@ def find_dataset_path(dataset_id: str) -> str:
     clean_target = os.path.basename(target).lower()
     clean_target_stem = os.path.splitext(clean_target)[0]
 
-    # Fast path: direct file existence in candidate roots
-    for root_dir in candidate_roots:
+    # When org_str is supplied, restrict local search to that organisation's directory + shared pitfalls
+    scoped_dirs: list[str] = []
+    if org_str:
+        for root_dir in candidate_roots:
+            org_sub = os.path.join(root_dir, org_str)
+            if os.path.isdir(org_sub):
+                scoped_dirs.append(org_sub)
+            pitfalls_sub = os.path.join(root_dir, "pitfalls")
+            if os.path.isdir(pitfalls_sub):
+                scoped_dirs.append(pitfalls_sub)
+    else:
+        scoped_dirs = list(candidate_roots)
+
+    # Fast path: direct file existence in scoped directories
+    for root_dir in scoped_dirs:
         for ext in ("", ".csv", ".parquet", ".pq"):
-            p1 = os.path.join(root_dir, target + ext)
+            p1 = os.path.join(root_dir, clean_target + ext)
             if os.path.isfile(p1):
                 return os.path.abspath(p1)
-            p2 = os.path.join(root_dir, clean_target + ext)
-            if os.path.isfile(p2):
-                return os.path.abspath(p2)
+            if org_str is None:
+                p2 = os.path.join(root_dir, target + ext)
+                if os.path.isfile(p2):
+                    return os.path.abspath(p2)
 
     EXCLUDED_DIRS = ("hidden_benchmarks", "prediction_logs", "workspaces", ".git", "__pycache__", "sandboxes")
 
-    # Pass A: Exact filename or stem match across all local upload directories
-    for root_dir in candidate_roots:
+    # Pass A: Exact filename or stem match (or dataset_id prefix match inside tenant folder)
+    for root_dir in scoped_dirs:
         for root, _, files in os.walk(root_dir):
             if any(skip in root for skip in EXCLUDED_DIRS):
                 continue
             for f in files:
                 if any(f.lower().endswith(ext) for ext in VALID_DATASET_EXTENSIONS):
                     f_lower = f.lower()
-                    if f_lower == clean_target or os.path.splitext(f_lower)[0] == clean_target_stem:
+                    if (
+                        f_lower == clean_target
+                        or os.path.splitext(f_lower)[0] == clean_target_stem
+                        or f_lower.startswith(f"{clean_target}_")
+                    ):
                         return os.path.join(root, f)
 
     # 3. Check MinIO / S3 Object Storage backend if not found on local disk
@@ -96,13 +127,13 @@ def find_dataset_path(dataset_id: str) -> str:
         from app.ingestion.storage_backend import get_configured_backend
         backend: Any = get_configured_backend()
         if backend is not None and hasattr(backend, "download_to_temp"):
-            temp_path = backend.download_to_temp(dataset_id=target)
+            temp_path = backend.download_to_temp(dataset_id=target, organisation_id=org_str)
             if temp_path and os.path.exists(temp_path):
                 return temp_path
     except Exception as exc:
         logger.debug("MinIO temp lookup in find_dataset_path: %s", exc)
 
-    # 4. Check PostgreSQL database records for Dataset.file_path
+    # 4. Check PostgreSQL database records for Dataset.file_path (scoped to org when provided)
     try:
         from sqlalchemy import create_engine, text
         db_url = os.environ.get("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/mlplatform")
@@ -110,19 +141,29 @@ def find_dataset_path(dataset_id: str) -> str:
             db_url = db_url.replace("+asyncpg", "")
         engine = create_engine(db_url, connect_args={"connect_timeout": 2})
         with engine.connect() as conn:
-            stmt = text("SELECT file_path FROM datasets WHERE id::text = :ds_id OR name = :name LIMIT 1")
-            res = conn.execute(stmt, {"ds_id": target, "name": os.path.basename(target)})
+            if org_str:
+                stmt = text(
+                    "SELECT file_path FROM datasets WHERE (id::text = :ds_id OR name = :name) "
+                    "AND organisation_id::text = :org_id LIMIT 1"
+                )
+                res = conn.execute(stmt, {"ds_id": target, "name": os.path.basename(target), "org_id": org_str})
+            else:
+                stmt = text("SELECT file_path FROM datasets WHERE id::text = :ds_id OR name = :name LIMIT 1")
+                res = conn.execute(stmt, {"ds_id": target, "name": os.path.basename(target)})
             row = res.fetchone()
             if row and row[0]:
                 stored_path = row[0]
                 if os.path.exists(stored_path):
                     return stored_path
-                # Try downloading from MinIO using the stored object key
                 try:
                     from app.ingestion.storage_backend import get_configured_backend
                     backend_db: Any = get_configured_backend()
                     if backend_db is not None and hasattr(backend_db, "download_to_temp"):
-                        temp_p = backend_db.download_to_temp(dataset_id=target, filename=os.path.basename(stored_path))
+                        temp_p = backend_db.download_to_temp(
+                            dataset_id=target,
+                            filename=os.path.basename(stored_path),
+                            organisation_id=org_str,
+                        )
                         if temp_p and os.path.exists(temp_p):
                             return temp_p
                 except Exception:
@@ -130,8 +171,8 @@ def find_dataset_path(dataset_id: str) -> str:
     except Exception:
         pass
 
-    # Pass C: Substring in filename
-    for root_dir in candidate_roots:
+    # Pass C: Substring in filename (only within scoped_dirs!)
+    for root_dir in scoped_dirs:
         for root, _, files in os.walk(root_dir):
             if any(skip in root for skip in EXCLUDED_DIRS):
                 continue
@@ -220,5 +261,9 @@ def load_dataset_dataframe(
     if file_path_hint and os.path.exists(file_path_hint) and os.path.isfile(file_path_hint):
         return _read_dataframe_from_path(file_path_hint)
 
-    resolved_path = find_dataset_path(dataset_id_str)
+    resolved_path = (
+        find_dataset_path(dataset_id_str, organisation_id=org_id_str)
+        if org_id_str is not None
+        else find_dataset_path(dataset_id_str)
+    )
     return _read_dataframe_from_path(resolved_path)

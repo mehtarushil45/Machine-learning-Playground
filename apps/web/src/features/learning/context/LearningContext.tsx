@@ -12,6 +12,19 @@
 import React, { createContext, useContext, useEffect, useState, useMemo, useCallback } from 'react'
 import { HeadsUpCard, PitfallStory, LearningProjectState } from '../rules/types'
 import { evaluateHeadsUpRules } from '../rules/registry'
+import { getInMemoryAccessToken } from '../../../services/apiClient'
+
+function learningHeaders(includeJson = false): Record<string, string> {
+  const headers: Record<string, string> = { 'X-ML-Auth': '1' }
+  if (includeJson) {
+    headers['Content-Type'] = 'application/json'
+  }
+  const token = getInMemoryAccessToken()
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  }
+  return headers
+}
 
 interface LearningContextValue {
   learningMode: boolean
@@ -67,7 +80,8 @@ export function LearningProvider({
     try {
       fetch('/api/v1/learning/signals', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: learningHeaders(true),
         body: JSON.stringify({
           event_type: eventType,
           card_id: cardId,
@@ -83,7 +97,10 @@ export function LearningProvider({
 
   // Fetch pitfall stories
   useEffect(() => {
-    fetch('/api/v1/learning/stories')
+    fetch('/api/v1/learning/stories', {
+      credentials: 'include',
+      headers: learningHeaders(false),
+    })
       .then((res) => (res.ok ? res.json() : []))
       .then((data) => {
         if (Array.isArray(data)) {
@@ -135,7 +152,11 @@ export function LearningProvider({
   const loadStoryDataset = useCallback(
     async (storyId: string) => {
       try {
-        const res = await fetch(`/api/v1/learning/stories/${storyId}/load`, { method: 'POST' })
+        const res = await fetch(`/api/v1/learning/stories/${encodeURIComponent(storyId)}/load`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: learningHeaders(false),
+        })
         if (!res.ok) throw new Error('Failed to load story dataset')
         return await res.json()
       } catch (err: any) {

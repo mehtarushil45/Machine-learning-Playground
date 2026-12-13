@@ -29,6 +29,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from app.core.security import resolve_safe_path, validate_safe_id
+
 logger = logging.getLogger("apex_ml.resource_ownership")
 
 SCHEMA_VERSION = "7a.1.0"
@@ -51,8 +53,10 @@ def _ownership_root() -> str:
 
 
 def _ownership_path(resource_type: str, resource_id: str) -> str:
-    return os.path.join(
-        _ownership_root(), resource_type, f"{resource_id}_ownership.json"
+    safe_type = validate_safe_id(resource_type, "resource_type", raise_http=False)
+    safe_id = validate_safe_id(resource_id, "resource_id", raise_http=False)
+    return str(
+        resolve_safe_path(_ownership_root(), safe_type, f"{safe_id}_ownership.json", raise_http=False)
     )
 
 

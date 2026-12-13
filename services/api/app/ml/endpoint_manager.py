@@ -79,6 +79,8 @@ _ENDPOINTS_INDEX = os.path.join(_ENDPOINTS_DIR, "index.json")
 
 _ENDPOINT_LOCK = Lock()
 
+from app.core.security import resolve_safe_path, validate_safe_id
+
 VALID_STATUSES: frozenset = frozenset({"PENDING", "ACTIVE", "INACTIVE", "DEPRECATED"})
 VALID_PROTOCOLS: frozenset = frozenset({"HTTP", "HTTPS", "GRPC"})
 VALID_AUTH: frozenset = frozenset({"NONE", "API_KEY", "JWT", "MTLS"})
@@ -116,7 +118,8 @@ def _read_json(path: str, default: Any = None) -> Any:
 
 
 def _endpoint_dir(endpoint_id: str) -> str:
-    return os.path.join(_ENDPOINTS_DIR, endpoint_id)
+    safe_id = validate_safe_id(endpoint_id, "endpoint_id", raise_http=False)
+    return str(resolve_safe_path(_ENDPOINTS_DIR, safe_id, raise_http=False))
 
 
 def _metadata_path(endpoint_id: str) -> str:
@@ -138,6 +141,8 @@ def _summary(record: Dict[str, Any]) -> Dict[str, Any]:
         "created_at":       record.get("created_at"),
         "updated_at":       record.get("updated_at"),
         "created_by":       record.get("created_by"),
+        "owner_id":         record.get("owner_id"),
+        "organisation_id":  record.get("organisation_id"),
     }
 
 

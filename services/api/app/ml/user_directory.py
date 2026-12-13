@@ -61,8 +61,8 @@ async def update_user_profile(
     if user is None:
         raise KeyError(f"User '{user_id}' not found")
 
-    if "display_name" in patch and hasattr(user, "full_name"):
-        user.full_name = patch["display_name"]
+    if "display_name" in patch and hasattr(user, "full_name") and isinstance(patch["display_name"], str):
+        user.full_name = patch["display_name"].strip()[:255]
 
     await db.commit()
     await db.refresh(user)

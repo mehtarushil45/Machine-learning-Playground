@@ -89,6 +89,8 @@ import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from app.core.security import resolve_safe_path, validate_safe_id
+
 logger = logging.getLogger("apex_ml.lineage")
 
 # ---------------------------------------------------------------------------
@@ -108,7 +110,8 @@ def _ensure_dirs() -> None:
 
 
 def _lineage_path(model_id: str) -> str:
-    return os.path.join(_LINEAGE_ROOT, f"{model_id}.json")
+    safe_id = validate_safe_id(model_id, "model_id", raise_http=False)
+    return str(resolve_safe_path(_LINEAGE_ROOT, f"{safe_id}.json", raise_http=False))
 
 
 # ---------------------------------------------------------------------------

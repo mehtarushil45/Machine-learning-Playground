@@ -129,8 +129,8 @@ async def blacklist_token(raw_token: str) -> bool:
 async def is_token_blacklisted(raw_token: str) -> bool:
     """Return True if the token has been revoked.
 
-    Fail-open: returns False (allow) if Redis is unreachable, so the API
-    remains available during Redis downtime.
+    Respects ``settings.blacklist_strict_mode``: when enabled, Redis outages
+    fail closed (treat token as revoked) rather than failing open.
     """
     key = _jti_key(raw_token)
     try:
@@ -138,10 +138,16 @@ async def is_token_blacklisted(raw_token: str) -> bool:
         result = await redis.exists(key)
         return bool(result)
     except Exception as exc:
+        if getattr(settings, "blacklist_strict_mode", False):
+            logger.error(
+                "Redis unavailable with BLACKLIST_STRICT_MODE=true — rejecting token (fail-closed): %s",
+                exc,
+            )
+            return True
         logger.warning(
             "Redis unavailable — blacklist check skipped (fail-open): %s", exc
         )
-        return False  # fail-open: allow the request
+        return False
 
 
 async def blacklist_all_user_tokens(user_id: str) -> bool:
@@ -159,8 +165,8 @@ async def blacklist_all_user_tokens(user_id: str) -> bool:
         redis = await get_redis()
         # INCR is atomic — safe under concurrent logins
         new_version = await redis.incr(key)
-        # Keep the version key alive for the max refresh token lifetime
-        max_ttl = settings.refresh_token_expire_days * 86_400
+        # Keep the version key alive across the maximum refresh/remember-me lifetime
+        max_ttl = max(settings.refresh_token_expire_days, settings.remember_me_expire_days) * 86_400
         await redis.expire(key, max_ttl)
         logger.info(
             "All tokens invalidated for user %s. new_version=%d", user_id, new_version
@@ -178,8 +184,14 @@ async def get_user_token_version(user_id: str) -> int:
         redis = await get_redis()
         val = await redis.get(key)
         return int(val) if val else 0
-    except Exception:
-        return 0  # fail-open: 0 matches any token that embeds ver=0
+    except Exception as exc:
+        if getattr(settings, "blacklist_strict_mode", False):
+            logger.error(
+                "Redis unavailable reading token_ver with BLACKLIST_STRICT_MODE=true: %s",
+                exc,
+            )
+            return 2**31 - 1
+        return 0  # fail-open when strict mode disabled
 
 
 async def get_blacklist_stats() -> dict:
@@ -327,13 +339,10 @@ async def rotate_session_family(
             return {"action": "reuse_detected"}
 
     except Exception as exc:
-        logger.error("Session family rotation error: %s", exc)
-        # Fail-safe: still blacklist the old token and return the newly generated ones
-        await blacklist_token(raw_old_refresh)
+        logger.error("Session family rotation error (failing closed): %s", exc)
         return {
-            "action": "rotated",
-            "access_token": new_access_token,
-            "refresh_token": new_refresh_token,
+            "action": "error",
+            "detail": "Session validation store is temporarily unavailable. Please retry.",
         }
 
 

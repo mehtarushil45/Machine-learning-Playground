@@ -15,10 +15,17 @@ or modify deployments they did not create.
 
 from __future__ import annotations
 import logging
+import uuid as _uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
 
+from app.core.security import (
+    extract_role_value,
+    is_tenant_record_visible,
+    validate_safe_id,
+    verify_api_key,
+)
 from app.dependencies import CurrentUser, DBSession
 import app.services.deployment_service as dep_svc
 from app.ml.deployment_manager import generate_integration_snippets
@@ -82,6 +89,35 @@ async def list_deployments_endpoint(
 
 
 @router.get(
+    "/v6a",
+    summary="[V6A] List deployment records",
+)
+async def v6a_list_deployments(
+    current_user: CurrentUser,
+    deployment_state: Optional[str] = None,
+    deployment_strategy: Optional[str] = None,
+    model_id: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> Dict[str, Any]:
+    """List V6A deployment summaries with optional filters."""
+    from app.ml.deployment_manager import list_v6a_deployment_records
+    all_records = list_v6a_deployment_records(
+        status=deployment_state,
+        strategy=deployment_strategy,
+        model_id=model_id,
+        limit=1000,
+        offset=0,
+    )
+    visible = [
+        r for r in all_records
+        if is_tenant_record_visible(r, current_user, resource_type="deployment")
+    ]
+    sliced = visible[offset: offset + limit]
+    return {"total": len(visible), "deployments": sliced}
+
+
+@router.get(
     "/{deployment_id}",
     response_model=DeploymentResponse,
     summary="Get deployment configuration details",
@@ -128,7 +164,7 @@ async def predict_deployment_endpoint(
         )
 
     if dep_info["require_api_key"]:
-        if not x_api_key or x_api_key != dep_info["api_key"]:
+        if not verify_api_key(x_api_key, dep_info["api_key"]):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or missing X-API-Key header authentication.",
@@ -260,6 +296,114 @@ from app.ml.endpoint_manager import (
 
 _v6a_router_logger = logging.getLogger("apex_ml.router.deployments.v6a")
 
+_DEPLOYMENT_ADMIN_ROLES = frozenset({"platform_owner", "platform_admin", "org_admin", "admin", "super_admin"})
+
+
+def _assert_deployment_write_role(current_user: CurrentUser) -> None:
+    role_val = extract_role_value(getattr(current_user, "role", None)).lower()
+    if role_val in ("viewer", "learner"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Role '{role_val}' does not have permission to manage deployments.",
+        )
+
+
+def _assert_model_tenant_access(model_id: str, current_user: CurrentUser) -> None:
+    from app.ml.model_registry import get_model_by_id
+    meta = get_model_by_id(model_id)
+    if meta is not None and not is_tenant_record_visible(meta, current_user, resource_type="model"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: model belongs to another organisation.",
+        )
+
+
+def _assert_v6a_deployment_access(deployment_id: str, current_user: CurrentUser) -> Dict[str, Any]:
+    validate_safe_id(deployment_id, "deployment_id")
+    record = get_v6a_deployment_record(deployment_id)
+    if record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"V6A deployment '{deployment_id}' not found.",
+        )
+    if not is_tenant_record_visible(record, current_user, resource_type="deployment"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to access this V6A deployment.",
+        )
+    return record
+
+
+def _assert_endpoint_access(endpoint_id: str, current_user: CurrentUser) -> Dict[str, Any]:
+    validate_safe_id(endpoint_id, "endpoint_id")
+    ep = get_endpoint(endpoint_id)
+    if ep is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Endpoint '{endpoint_id}' not found.",
+        )
+    if not is_tenant_record_visible(ep, current_user, resource_type="endpoint"):
+        dep_id = ep.get("deployment_id")
+        dep_rec = get_v6a_deployment_record(dep_id) if dep_id else None
+        if dep_rec is None or not is_tenant_record_visible(dep_rec, current_user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to access this endpoint.",
+            )
+    return ep
+
+
+async def _assert_monitoring_target_access(
+    deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
+    *,
+    require_v6a_or_db: bool = False,
+) -> None:
+    validate_safe_id(deployment_id, "deployment_id")
+    v6a_rec = get_v6a_deployment_record(deployment_id)
+    if v6a_rec is not None:
+        if not is_tenant_record_visible(v6a_rec, current_user):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to deployment monitoring.")
+        return
+
+    db_found = False
+    try:
+        _uuid.UUID(deployment_id)
+        db_dep = await dep_svc.get_deployment(deployment_id, db=db)
+        dep_svc.assert_owner(db_dep, str(current_user.id))
+        db_found = True
+    except HTTPException as exc:
+        if exc.status_code != status.HTTP_404_NOT_FOUND:
+            raise
+    except ValueError:
+        pass
+
+    if require_v6a_or_db and not db_found:
+        return
+
+
+async def _require_monitor_access(
+    deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
+) -> str:
+    await _assert_monitoring_target_access(deployment_id, current_user, db)
+    from app.ml.monitoring import monitoring_registry
+    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
+    if not monitors:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No monitor for deployment '{deployment_id}'.",
+        )
+    mon_rec = monitoring_registry.get_monitor(monitors[0]["monitoring_id"]) or monitors[0]
+    if not is_tenant_record_visible(mon_rec, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied to deployment monitoring.",
+        )
+    return monitors[0]["monitoring_id"]
+
 # ---------------------------------------------------------------------------
 # V6A Request models
 # ---------------------------------------------------------------------------
@@ -368,6 +512,7 @@ class V6AUpdateEndpointStatusRequest(BaseModel):
 )
 async def v6a_create_deployment(
     body: V6ACreateDeploymentRequest,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
     """Create a V6A enterprise deployment.
 
@@ -382,12 +527,23 @@ async def v6a_create_deployment(
 
     Returns the full V6A deployment record (state = CREATED).
     """
+    _assert_deployment_write_role(current_user)
+    if body.admin_override:
+        role_val = extract_role_value(getattr(current_user, "role", None)).lower()
+        if role_val not in _DEPLOYMENT_ADMIN_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only governance administrators may set admin_override=True.",
+            )
+    _assert_model_tenant_access(body.model_id, current_user)
+    actor_id = str(current_user.id)
+    org_id = str(current_user.organisation_id) if getattr(current_user, "organisation_id", None) else None
     try:
         record = create_v6a_deployment(
             model_id=body.model_id,
             deployment_name=body.deployment_name,
             deployment_strategy=body.deployment_strategy,
-            created_by=body.created_by,
+            created_by=actor_id,
             admin_override=body.admin_override,
             endpoint_name=body.endpoint_name,
             endpoint_route=body.endpoint_route,
@@ -396,6 +552,8 @@ async def v6a_create_deployment(
             deployment_version=body.deployment_version,
             strategy_kwargs=body.strategy_kwargs,
             tags=body.tags,
+            owner_id=actor_id,
+            organisation_id=org_id,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -408,9 +566,14 @@ async def v6a_create_deployment(
     "/v6a/active",
     summary="[V6A] List ACTIVE deployment IDs",
 )
-async def v6a_list_active() -> Dict[str, Any]:
-    """Return the list of currently ACTIVE V6A deployment IDs (O(1) lookup)."""
-    ids = list_active_v6a_deployments()
+async def v6a_list_active(current_user: CurrentUser) -> Dict[str, Any]:
+    """Return the list of currently ACTIVE V6A deployment IDs visible to caller's organisation."""
+    raw_ids = list_active_v6a_deployments()
+    ids = [
+        dep_id
+        for dep_id in raw_ids
+        if is_tenant_record_visible(get_v6a_deployment_record(dep_id), current_user, resource_type="deployment")
+    ]
     return {"active_count": len(ids), "active_deployment_ids": ids}
 
 
@@ -418,40 +581,12 @@ async def v6a_list_active() -> Dict[str, Any]:
     "/v6a/strategies",
     summary="[V6A] List deployment strategies and configuration schemas",
 )
-async def v6a_list_strategies() -> Dict[str, Any]:
+async def v6a_list_strategies(current_user: CurrentUser) -> Dict[str, Any]:
     """Return the available deployment strategies and their configuration schemas."""
     schemas = {}
     for name in sorted(STRATEGY_NAMES):
         schemas[name] = get_strategy_schema(name)
     return {"strategies": schemas, "strategy_names": sorted(STRATEGY_NAMES)}
-
-
-@router.get(
-    "/v6a",
-    summary="[V6A] List deployment records",
-)
-async def v6a_list_deployments(
-    deployment_state: Optional[str] = None,
-    deployment_strategy: Optional[str] = None,
-    model_id: Optional[str] = None,
-    limit: int = 50,
-    offset: int = 0,
-) -> Dict[str, Any]:
-    """List V6A deployment summaries with optional filters.
-
-    Filters:
-    - ``deployment_state``: e.g. ACTIVE, CREATED, FAILED
-    - ``deployment_strategy``: BLUE_GREEN, CANARY, ROLLING
-    - ``model_id``: filter by model
-    """
-    records = list_v6a_deployment_records(
-        status=deployment_state,
-        strategy=deployment_strategy,
-        model_id=model_id,
-        limit=limit,
-        offset=offset,
-    )
-    return {"total": len(records), "deployments": records}
 
 
 # ---------------------------------------------------------------------------
@@ -465,14 +600,17 @@ async def v6a_list_deployments(
 )
 async def v6a_register_endpoint(
     body: V6ARegisterEndpointRequest,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
-    """Register a V6A endpoint record.
-
-    Endpoints are governance metadata describing the logical service entry point
-    for a deployment. This does not bind an actual HTTP server.
-    """
+    """Register a V6A endpoint record scoped to the caller's organisation."""
+    _assert_deployment_write_role(current_user)
+    _assert_v6a_deployment_access(body.deployment_id, current_user)
+    _assert_model_tenant_access(body.model_id, current_user)
     record = body.model_dump()
     record["tags"] = record.get("tags") or []
+    record["created_by"] = str(current_user.id)
+    record["owner_id"] = str(current_user.id)
+    record["organisation_id"] = str(current_user.organisation_id) if getattr(current_user, "organisation_id", None) else None
     try:
         ep_id = register_endpoint(record)
     except ValueError as exc:
@@ -488,28 +626,27 @@ async def v6a_register_endpoint(
     summary="[V6A] List all endpoints",
 )
 async def v6a_list_endpoints(
+    current_user: CurrentUser,
     ep_status: Optional[str] = None,
     model_family: Optional[str] = None,
     limit: int = 50,
 ) -> Dict[str, Any]:
-    """List V6A endpoint summaries with optional filters."""
-    records = list_endpoints(status=ep_status, model_family=model_family, limit=limit)
-    return {"total": len(records), "endpoints": records}
+    """List V6A endpoint summaries visible to caller's organisation."""
+    records = list_endpoints(status=ep_status, model_family=model_family, limit=500)
+    visible = [
+        ep for ep in records
+        if is_tenant_record_visible(ep, current_user, resource_type="endpoint")
+    ][:limit]
+    return {"total": len(visible), "endpoints": visible}
 
 
 @router.get(
     "/v6a/endpoints/{endpoint_id}",
     summary="[V6A] Get endpoint by ID",
 )
-async def v6a_get_endpoint(endpoint_id: str) -> Dict[str, Any]:
+async def v6a_get_endpoint(endpoint_id: str, current_user: CurrentUser) -> Dict[str, Any]:
     """Return the full V6A endpoint record."""
-    ep = get_endpoint(endpoint_id)
-    if ep is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Endpoint '{endpoint_id}' not found.",
-        )
-    return ep
+    return _assert_endpoint_access(endpoint_id, current_user)
 
 
 @router.patch(
@@ -519,8 +656,11 @@ async def v6a_get_endpoint(endpoint_id: str) -> Dict[str, Any]:
 async def v6a_update_endpoint_status(
     endpoint_id: str,
     body: V6AUpdateEndpointStatusRequest,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
     """Update the status of a V6A endpoint (PENDING | ACTIVE | INACTIVE | DEPRECATED)."""
+    _assert_deployment_write_role(current_user)
+    _assert_endpoint_access(endpoint_id, current_user)
     try:
         return update_ep_status(endpoint_id, body.status)
     except KeyError:
@@ -538,11 +678,10 @@ async def v6a_update_endpoint_status(
     "/v6a/endpoints/{endpoint_id}/deprecate",
     summary="[V6A] Deprecate endpoint",
 )
-async def v6a_deprecate_endpoint(endpoint_id: str) -> Dict[str, Any]:
-    """Permanently mark a V6A endpoint as DEPRECATED.
-
-    A DEPRECATED endpoint cannot be reactivated.
-    """
+async def v6a_deprecate_endpoint(endpoint_id: str, current_user: CurrentUser) -> Dict[str, Any]:
+    """Permanently mark a V6A endpoint as DEPRECATED."""
+    _assert_deployment_write_role(current_user)
+    _assert_endpoint_access(endpoint_id, current_user)
     try:
         return deprecate_endpoint(endpoint_id)
     except KeyError:
@@ -556,27 +695,18 @@ async def v6a_deprecate_endpoint(endpoint_id: str) -> Dict[str, Any]:
     "/v6a/{deployment_id}",
     summary="[V6A] Get full deployment record",
 )
-async def v6a_get_deployment(deployment_id: str) -> Dict[str, Any]:
+async def v6a_get_deployment(deployment_id: str, current_user: CurrentUser) -> Dict[str, Any]:
     """Return the full V6A deployment record including strategy config and policy result."""
-    record = get_v6a_deployment_record(deployment_id)
-    if record is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"V6A deployment '{deployment_id}' not found.",
-        )
-    return record
+    return _assert_v6a_deployment_access(deployment_id, current_user)
 
 
 @router.get(
     "/v6a/{deployment_id}/history",
     summary="[V6A] Get deployment state event log",
 )
-async def v6a_get_history(deployment_id: str) -> Dict[str, Any]:
-    """Return the immutable state event log for a V6A deployment.
-
-    Event format mirrors V5B governance events for platform audit consistency:
-    event_id, timestamp, event_type, previous_state, new_state, performed_by, reason.
-    """
+async def v6a_get_history(deployment_id: str, current_user: CurrentUser) -> Dict[str, Any]:
+    """Return the immutable state event log for a V6A deployment."""
+    _assert_v6a_deployment_access(deployment_id, current_user)
     try:
         history = get_v6a_state_history(deployment_id)
     except KeyError:
@@ -591,14 +721,9 @@ async def v6a_get_history(deployment_id: str) -> Dict[str, Any]:
     "/v6a/{deployment_id}/transitions",
     summary="[V6A] Get valid next state transitions",
 )
-async def v6a_get_transitions(deployment_id: str) -> Dict[str, Any]:
+async def v6a_get_transitions(deployment_id: str, current_user: CurrentUser) -> Dict[str, Any]:
     """Return the valid next states from the deployment's current state."""
-    record = get_v6a_deployment_record(deployment_id)
-    if record is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"V6A deployment '{deployment_id}' not found.",
-        )
+    record = _assert_v6a_deployment_access(deployment_id, current_user)
     current = record.get("deployment_state", "UNKNOWN")
     try:
         valid = get_valid_transitions(current)
@@ -618,17 +743,13 @@ async def v6a_get_transitions(deployment_id: str) -> Dict[str, Any]:
 async def v6a_validate(
     deployment_id: str,
     body: V6AValidateRequest,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
-    """Trigger pre-flight validation for a V6A deployment.
-
-    Transitions: CREATED → VALIDATING → DEPLOYING (or FAILED on error).
-
-    Checks:
-    - Governance state is CANDIDATE, STAGING, or PRODUCTION.
-    - Model binary path is present in registry.
-    """
+    """Trigger pre-flight validation for a V6A deployment."""
+    _assert_deployment_write_role(current_user)
+    _assert_v6a_deployment_access(deployment_id, current_user)
     try:
-        return validate_v6a_deployment(deployment_id, performed_by=body.performed_by)
+        return validate_v6a_deployment(deployment_id, performed_by=str(current_user.id))
     except KeyError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -645,16 +766,13 @@ async def v6a_validate(
 async def v6a_deploy(
     deployment_id: str,
     body: V6ADeployRequest,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
-    """Promote a V6A deployment to ACTIVE.
-
-    Post-activation:
-    - Model governance state advanced to PRODUCTION (non-blocking).
-    - Champion pointer updated in model_version_manager (non-blocking).
-    - Endpoint status set to ACTIVE (non-blocking).
-    """
+    """Promote a V6A deployment to ACTIVE."""
+    _assert_deployment_write_role(current_user)
+    _assert_v6a_deployment_access(deployment_id, current_user)
     try:
-        return deploy_v6a(deployment_id, performed_by=body.performed_by)
+        return deploy_v6a(deployment_id, performed_by=str(current_user.id))
     except KeyError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -671,19 +789,16 @@ async def v6a_deploy(
 async def v6a_scale(
     deployment_id: str,
     body: V6AScaleRequest,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
-    """Trigger a scaling operation.
-
-    CANARY: pass ``{"advance_stage": true}`` in ``scaling_config`` to
-    advance to the next traffic percentage stage.
-
-    ROLLING: pass ``{"batch_updated": N}`` to record batch progress.
-    """
+    """Trigger a scaling operation."""
+    _assert_deployment_write_role(current_user)
+    _assert_v6a_deployment_access(deployment_id, current_user)
     try:
         return scale_v6a(
             deployment_id,
             scaling_config=body.scaling_config,
-            performed_by=body.performed_by,
+            performed_by=str(current_user.id),
             reason=body.reason,
         )
     except KeyError:
@@ -702,17 +817,17 @@ async def v6a_scale(
 async def v6a_update(
     deployment_id: str,
     body: V6AUpdateRequest,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
-    """Perform a champion model swap on a live deployment.
-
-    The new model must have governance state CANDIDATE, STAGING, or PRODUCTION.
-    V5B governance is updated non-blocking.
-    """
+    """Perform a champion model swap on a live deployment."""
+    _assert_deployment_write_role(current_user)
+    _assert_v6a_deployment_access(deployment_id, current_user)
+    _assert_model_tenant_access(body.new_model_id, current_user)
     try:
         return update_v6a_deployment(
             deployment_id,
             new_model_id=body.new_model_id,
-            performed_by=body.performed_by,
+            performed_by=str(current_user.id),
             reason=body.reason,
         )
     except KeyError:
@@ -731,23 +846,18 @@ async def v6a_update(
 async def v6a_rollback(
     deployment_id: str,
     body: V6ARollbackRequest,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
-    """Roll back a V6A deployment to a prior model version.
-
-    Rollback is fully delegated to V5B:
-    - ``model_governance.rollback_governance()``
-    - ``model_governance.deprecate_governance()``
-    - ``model_version_manager.record_rollback_event()``
-
-    Zero new rollback logic in V6A.
-
-    If ``target_model_id`` is not provided, it is resolved from the strategy config.
-    """
+    """Roll back a V6A deployment to a prior model version."""
+    _assert_deployment_write_role(current_user)
+    _assert_v6a_deployment_access(deployment_id, current_user)
+    if body.target_model_id:
+        _assert_model_tenant_access(body.target_model_id, current_user)
     try:
         return rollback_v6a(
             deployment_id,
             target_model_id=body.target_model_id,
-            performed_by=body.performed_by,
+            performed_by=str(current_user.id),
             reason=body.reason,
         )
     except KeyError:
@@ -766,16 +876,15 @@ async def v6a_rollback(
 async def v6a_archive(
     deployment_id: str,
     body: V6AArchiveRequest,
+    current_user: CurrentUser,
 ) -> Dict[str, Any]:
-    """Archive a V6A deployment permanently.
-
-    ARCHIVED is a terminal state — no further transitions are possible.
-    The endpoint is automatically DEPRECATED.
-    """
+    """Archive a V6A deployment permanently."""
+    _assert_deployment_write_role(current_user)
+    _assert_v6a_deployment_access(deployment_id, current_user)
     try:
         return archive_v6a(
             deployment_id,
-            performed_by=body.performed_by,
+            performed_by=str(current_user.id),
             reason=body.reason,
         )
     except KeyError:
@@ -791,8 +900,9 @@ async def v6a_archive(
     "/v6a/{deployment_id}/endpoint",
     summary="[V6A] Get endpoint metadata for a deployment",
 )
-async def v6a_get_deployment_endpoint(deployment_id: str) -> Dict[str, Any]:
+async def v6a_get_deployment_endpoint(deployment_id: str, current_user: CurrentUser) -> Dict[str, Any]:
     """Return the endpoint metadata record for a V6A deployment."""
+    _assert_v6a_deployment_access(deployment_id, current_user)
     ep = get_v6a_endpoint(deployment_id)
     if ep is None:
         raise HTTPException(
@@ -826,28 +936,22 @@ from app.ml.monitoring import monitoring_manager
 async def v6b_create_monitor(
     deployment_id: str,
     body: Dict[str, Any],
+    current_user: CurrentUser,
+    db: DBSession,
 ) -> Dict[str, Any]:
-    """Create a monitoring configuration for a deployed model.
-
-    Body fields:
-    - model_id (required): Model ID to monitor
-    - monitoring_name (optional): Human-readable name
-    - created_by (optional): Creator identifier
-    - enabled_checks (optional): {data_drift, performance, system}
-    - data_drift_config (optional): Drift detection thresholds
-    - performance_config (optional): Performance metric config
-    - system_config (optional): Latency/throughput thresholds
-    - alert_config (optional): Alert rules and channels
-    - scheduled_retraining_cron (optional): Cron expression (V6C architecture)
-    """
+    """Create a monitoring configuration for a deployed model scoped to caller's organisation."""
+    _assert_deployment_write_role(current_user)
+    await _assert_monitoring_target_access(deployment_id, current_user, db)
     model_id = body.get("model_id")
     if not model_id:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="'model_id' is required.",
         )
+    _assert_model_tenant_access(str(model_id), current_user)
     monitoring_name = body.get("monitoring_name", f"monitor-{deployment_id[:8]}")
-    created_by = body.get("created_by", "api")
+    actor_id = str(current_user.id)
+    org_id = str(current_user.organisation_id) if getattr(current_user, "organisation_id", None) else None
     config_overrides = {
         k: v for k, v in body.items()
         if k in {"enabled_checks", "data_drift_config", "performance_config",
@@ -859,7 +963,9 @@ async def v6b_create_monitor(
             model_id=model_id,
             monitoring_name=monitoring_name,
             config_overrides=config_overrides or None,
-            created_by=created_by,
+            created_by=actor_id,
+            owner_id=actor_id,
+            organisation_id=org_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
@@ -872,16 +978,13 @@ async def v6b_create_monitor(
     summary="[V6B] Get monitoring summary for a deployment",
     tags=["V6B Monitoring"],
 )
-async def v6b_get_monitor(deployment_id: str) -> Dict[str, Any]:
+async def v6b_get_monitor(
+    deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
+) -> Dict[str, Any]:
     """Get monitoring config, status, and latest report summaries for a deployment."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No monitoring config found for deployment '{deployment_id}'.",
-        )
-    monitoring_id = monitors[0]["monitoring_id"]
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     try:
         return monitoring_manager.get_monitor_summary(monitoring_id)
     except ValueError as exc:
@@ -895,18 +998,15 @@ async def v6b_get_monitor(deployment_id: str) -> Dict[str, Any]:
 )
 async def v6b_start_monitoring(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     body: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Start monitoring for a deployment. Computes baselines, then transitions to ACTIVE."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
-    performed_by = (body or {}).get("performed_by", "api")
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     try:
-        return monitoring_manager.start_monitoring(monitoring_id, performed_by=performed_by)
+        return monitoring_manager.start_monitoring(monitoring_id, performed_by=str(current_user.id))
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -918,19 +1018,16 @@ async def v6b_start_monitoring(
 )
 async def v6b_pause_monitoring(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     body: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Pause an ACTIVE or ALERTING monitor."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
-    performed_by = (body or {}).get("performed_by", "api")
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     reason = (body or {}).get("reason")
     try:
-        return monitoring_manager.pause_monitoring(monitoring_id, performed_by, reason)
+        return monitoring_manager.pause_monitoring(monitoring_id, str(current_user.id), reason)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -942,18 +1039,15 @@ async def v6b_pause_monitoring(
 )
 async def v6b_resume_monitoring(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     body: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Resume a PAUSED monitor."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
-    performed_by = (body or {}).get("performed_by", "api")
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     try:
-        return monitoring_manager.resume_monitoring(monitoring_id, performed_by)
+        return monitoring_manager.resume_monitoring(monitoring_id, str(current_user.id))
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -965,19 +1059,16 @@ async def v6b_resume_monitoring(
 )
 async def v6b_stop_monitoring(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     body: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Stop a monitor permanently. STOPPED is a terminal state."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
-    performed_by = (body or {}).get("performed_by", "api")
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     reason = (body or {}).get("reason")
     try:
-        return monitoring_manager.stop_monitoring(monitoring_id, performed_by, reason)
+        return monitoring_manager.stop_monitoring(monitoring_id, str(current_user.id), reason)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -987,14 +1078,13 @@ async def v6b_stop_monitoring(
     summary="[V6B] Get monitoring lifecycle event log",
     tags=["V6B Monitoring"],
 )
-async def v6b_get_monitoring_history(deployment_id: str) -> Dict[str, Any]:
+async def v6b_get_monitoring_history(
+    deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
+) -> Dict[str, Any]:
     """Return the immutable monitoring lifecycle event log."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     return monitoring_manager.get_monitoring_history(monitoring_id)
 
 
@@ -1009,18 +1099,15 @@ async def v6b_get_monitoring_history(deployment_id: str) -> Dict[str, Any]:
 )
 async def v6b_run_drift_check(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     body: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run feature drift, schema drift, missing value drift, and distribution drift checks."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
-    performed_by = (body or {}).get("performed_by", "api")
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     try:
-        return monitoring_manager.run_drift_check(monitoring_id, performed_by)
+        return monitoring_manager.run_drift_check(monitoring_id, str(current_user.id))
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -1032,18 +1119,15 @@ async def v6b_run_drift_check(
 )
 async def v6b_run_performance_check(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     body: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run performance metrics check. Requires submitted actuals for accuracy/F1."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
-    performed_by = (body or {}).get("performed_by", "api")
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     try:
-        return monitoring_manager.run_performance_check(monitoring_id, performed_by)
+        return monitoring_manager.run_performance_check(monitoring_id, str(current_user.id))
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -1055,18 +1139,15 @@ async def v6b_run_performance_check(
 )
 async def v6b_run_system_check(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     body: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run system metrics check: latency percentiles, throughput, error rate."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
-    performed_by = (body or {}).get("performed_by", "api")
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     try:
-        return monitoring_manager.run_system_check(monitoring_id, performed_by)
+        return monitoring_manager.run_system_check(monitoring_id, str(current_user.id))
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -1078,18 +1159,15 @@ async def v6b_run_system_check(
 )
 async def v6b_run_full_check(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     body: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run all enabled checks (drift, performance, system) and return combined summary."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
-    performed_by = (body or {}).get("performed_by", "api")
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     try:
-        return monitoring_manager.run_full_check(monitoring_id, performed_by)
+        return monitoring_manager.run_full_check(monitoring_id, str(current_user.id))
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -1105,15 +1183,13 @@ async def v6b_run_full_check(
 )
 async def v6b_list_drift_reports(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     limit: int = 20,
 ) -> Dict[str, Any]:
     """List drift report summaries, newest first."""
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
     reports = monitoring_registry.list_reports(monitoring_id, "drift", limit=limit)
     return {"monitoring_id": monitoring_id, "reports": reports, "count": len(reports)}
 
@@ -1125,15 +1201,13 @@ async def v6b_list_drift_reports(
 )
 async def v6b_list_performance_reports(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     limit: int = 20,
 ) -> Dict[str, Any]:
     """List performance report summaries, newest first."""
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
     reports = monitoring_registry.list_reports(monitoring_id, "performance", limit=limit)
     return {"monitoring_id": monitoring_id, "reports": reports, "count": len(reports)}
 
@@ -1145,15 +1219,13 @@ async def v6b_list_performance_reports(
 )
 async def v6b_list_system_reports(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     limit: int = 20,
 ) -> Dict[str, Any]:
     """List system metric report summaries, newest first."""
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
     reports = monitoring_registry.list_reports(monitoring_id, "system", limit=limit)
     return {"monitoring_id": monitoring_id, "reports": reports, "count": len(reports)}
 
@@ -1169,17 +1241,15 @@ async def v6b_list_system_reports(
 )
 async def v6b_list_alerts(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     severity: Optional[str] = None,
     resolved: Optional[bool] = None,
     limit: int = 50,
 ) -> Dict[str, Any]:
     """List alerts. Filter by severity (INFO/WARNING/CRITICAL) and resolved status."""
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
     alerts = monitoring_registry.list_alerts(monitoring_id, severity=severity, resolved=resolved, limit=limit)
     return {"monitoring_id": monitoring_id, "alerts": alerts, "count": len(alerts)}
 
@@ -1193,18 +1263,15 @@ async def v6b_resolve_alert(
     deployment_id: str,
     alert_id: str,
     body: Dict[str, Any],
+    current_user: CurrentUser,
+    db: DBSession,
 ) -> Dict[str, Any]:
     """Resolve an active alert. Transitions ALERTING → ACTIVE if no CRITICAL alerts remain."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
-    resolved_by = body.get("resolved_by", "api")
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     resolution_note = body.get("resolution_note", "")
     try:
-        return monitoring_manager.resolve_alert(monitoring_id, alert_id, resolved_by, resolution_note)
+        return monitoring_manager.resolve_alert(monitoring_id, alert_id, str(current_user.id), resolution_note)
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -1221,18 +1288,12 @@ async def v6b_resolve_alert(
 async def v6b_submit_actuals(
     deployment_id: str,
     body: Dict[str, Any],
+    current_user: CurrentUser,
+    db: DBSession,
 ) -> Dict[str, Any]:
-    """Submit ground truth labels linked to prediction log_ids.
-
-    Body: {"actuals": [{"log_id_ref": "<prediction_id>", "actual": <label>}, ...]}
-    Stores in daily JSONL files: actuals/YYYY-MM-DD.jsonl
-    """
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
+    """Submit ground truth labels linked to prediction log_ids."""
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     actuals_list = body.get("actuals", [])
     if not actuals_list:
         raise HTTPException(
@@ -1258,22 +1319,16 @@ async def v6b_submit_actuals(
 async def v6b_trigger_retraining(
     deployment_id: str,
     body: Dict[str, Any],
+    current_user: CurrentUser,
+    db: DBSession,
 ) -> Dict[str, Any]:
-    """Create a MANUAL retraining request (status=PENDING, requires human approval).
-
-    Body: {"reason": "...", "requested_by": "mlops", "priority": "HIGH"}
-    """
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
+    """Create a MANUAL retraining request (status=PENDING, requires human approval)."""
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     reason = body.get("reason", "Manual retraining request")
-    requested_by = body.get("requested_by", "api")
     priority = body.get("priority", "MEDIUM")
     try:
-        return monitoring_manager.trigger_retraining(monitoring_id, reason, requested_by, priority)
+        return monitoring_manager.trigger_retraining(monitoring_id, reason, str(current_user.id), priority)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -1285,16 +1340,13 @@ async def v6b_trigger_retraining(
 )
 async def v6b_list_retraining(
     deployment_id: str,
+    current_user: CurrentUser,
+    db: DBSession,
     req_status: Optional[str] = None,
     limit: int = 50,
 ) -> Dict[str, Any]:
     """List retraining requests. Filter by status (PENDING/APPROVED/REJECTED/etc.)."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     from app.ml.monitoring import retraining_manager
     requests = retraining_manager.list_retraining_requests(
         monitoring_id=monitoring_id, status=req_status, limit=limit
@@ -1311,12 +1363,21 @@ async def v6b_approve_retraining(
     deployment_id: str,
     request_id: str,
     body: Dict[str, Any],
+    current_user: CurrentUser,
+    db: DBSession,
 ) -> Dict[str, Any]:
     """Approve a retraining request (PENDING → APPROVED)."""
-    from app.ml.monitoring import retraining_manager
-    approved_by = body.get("approved_by", "api")
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
+    from app.ml.monitoring import monitoring_registry, retraining_manager
+    req_rec = monitoring_registry.get_retraining_request(request_id)
+    if req_rec is None or req_rec.get("monitoring_id") != monitoring_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Retraining request '{request_id}' not found for deployment '{deployment_id}'.",
+        )
     try:
-        return retraining_manager.approve_retraining(request_id, approved_by)
+        return retraining_manager.approve_retraining(request_id, str(current_user.id))
     except (ValueError, KeyError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -1330,13 +1391,22 @@ async def v6b_reject_retraining(
     deployment_id: str,
     request_id: str,
     body: Dict[str, Any],
+    current_user: CurrentUser,
+    db: DBSession,
 ) -> Dict[str, Any]:
     """Reject a retraining request (PENDING → REJECTED)."""
-    from app.ml.monitoring import retraining_manager
-    rejected_by = body.get("rejected_by", "api")
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
+    from app.ml.monitoring import monitoring_registry, retraining_manager
+    req_rec = monitoring_registry.get_retraining_request(request_id)
+    if req_rec is None or req_rec.get("monitoring_id") != monitoring_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Retraining request '{request_id}' not found for deployment '{deployment_id}'.",
+        )
     reason = body.get("reason", "Rejected by reviewer")
     try:
-        return retraining_manager.reject_retraining(request_id, rejected_by, reason)
+        return retraining_manager.reject_retraining(request_id, str(current_user.id), reason)
     except (ValueError, KeyError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
@@ -1349,14 +1419,12 @@ async def v6b_reject_retraining(
 async def v6b_update_monitor_config(
     deployment_id: str,
     body: Dict[str, Any],
+    current_user: CurrentUser,
+    db: DBSession,
 ) -> Dict[str, Any]:
     """Update monitoring configuration (thresholds, alert rules, enabled checks, etc.)."""
-    from app.ml.monitoring import monitoring_registry
-    monitors = monitoring_registry.list_monitors(deployment_id=deployment_id, limit=1)
-    if not monitors:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail=f"No monitor for deployment '{deployment_id}'.")
-    monitoring_id = monitors[0]["monitoring_id"]
+    _assert_deployment_write_role(current_user)
+    monitoring_id = await _require_monitor_access(deployment_id, current_user, db)
     try:
         return monitoring_manager.update_monitor_config(monitoring_id, body)
     except ValueError as exc:
@@ -1364,40 +1432,58 @@ async def v6b_update_monitor_config(
 
 
 # ---------------------------------------------------------------------------
-# Global monitoring endpoints (cross-deployment)
+# Global monitoring endpoints (cross-deployment, scoped to tenant)
 # ---------------------------------------------------------------------------
 
 @router.get(
     "/v6a/monitoring/alerts",
-    summary="[V6B] List all alerts across all deployments",
+    summary="[V6B] List all alerts across caller's visible deployments",
     tags=["V6B Monitoring Global"],
 )
 async def v6b_list_all_alerts(
+    current_user: CurrentUser,
     severity: Optional[str] = None,
     resolved: Optional[bool] = None,
     limit: int = 100,
 ) -> Dict[str, Any]:
-    """Global alert list across all monitored deployments."""
-    return monitoring_manager.get_all_alerts(severity=severity, resolved=resolved, limit=limit)
+    """Global alert list filtered strictly to deployments visible to caller's organisation."""
+    from app.ml.monitoring import monitoring_registry
+    all_monitors = monitoring_registry.list_monitors(limit=1000, offset=0)
+    visible_monitor_ids = {
+        m["monitoring_id"]
+        for m in all_monitors
+        if is_tenant_record_visible(m, current_user)
+    }
+    res = monitoring_manager.get_all_alerts(severity=severity, resolved=resolved, limit=1000)
+    alerts = [
+        a for a in res.get("alerts", [])
+        if a.get("monitoring_id") in visible_monitor_ids
+    ][:limit]
+    return {"total": len(alerts), "alerts": alerts}
 
 
 @router.get(
     "/v6a/monitoring/monitors",
-    summary="[V6B] List all monitoring configs",
+    summary="[V6B] List all monitoring configs visible to caller",
     tags=["V6B Monitoring Global"],
 )
 async def v6b_list_all_monitors(
+    current_user: CurrentUser,
     deployment_id: Optional[str] = None,
     model_id: Optional[str] = None,
     state: Optional[str] = None,
     limit: int = 50,
     offset: int = 0,
 ) -> Dict[str, Any]:
-    """List all monitoring configurations with optional filters."""
-    return monitoring_manager.list_monitors(
+    """List monitoring configurations visible to caller's organisation."""
+    from app.ml.monitoring import monitoring_registry
+    all_monitors = monitoring_registry.list_monitors(
         deployment_id=deployment_id,
         model_id=model_id,
         state=state,
-        limit=limit,
-        offset=offset,
+        limit=1000,
+        offset=0,
     )
+    visible = [m for m in all_monitors if is_tenant_record_visible(m, current_user)]
+    sliced = visible[offset: offset + limit]
+    return {"total": len(visible), "monitors": sliced}

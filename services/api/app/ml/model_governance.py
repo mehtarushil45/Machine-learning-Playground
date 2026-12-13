@@ -106,6 +106,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import uuid
 
+from app.core.security import resolve_safe_path, validate_safe_id
+
 logger = logging.getLogger("apex_ml.governance")
 
 # ---------------------------------------------------------------------------
@@ -118,7 +120,8 @@ _REGISTRY_ROOT = os.path.abspath(
 
 
 def _model_dir(model_id: str) -> str:
-    return os.path.join(_REGISTRY_ROOT, model_id)
+    safe_id = validate_safe_id(model_id, "model_id", raise_http=False)
+    return str(resolve_safe_path(_REGISTRY_ROOT, safe_id, raise_http=False))
 
 
 def _governance_path(model_id: str) -> str:

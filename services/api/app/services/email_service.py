@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import email.message
 import logging
+import re
 import smtplib
 from typing import Optional
 
@@ -83,12 +84,13 @@ class EmailService:
             logger.info("EMAIL DELIVERED to=%s via SMTP successfully", to_email)
             return True
         except Exception as exc:
+            redacted_preview = re.sub(r"(token=)[^\s&\"'<>]+", r"\1[REDACTED]", text_content)
             logger.warning(
-                "SMTP delivery failed to %s:%d (%s). Falling back to console logging. Link in email body:\n%s",
+                "SMTP delivery failed to %s:%d (%s). Link preview (tokens redacted):\n%s",
                 settings.smtp_host,
                 settings.smtp_port,
                 exc,
-                text_content,
+                redacted_preview,
             )
             return False
 

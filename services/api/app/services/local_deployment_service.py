@@ -67,11 +67,14 @@ def _log_entry(msg: str, event: str = "LIFECYCLE_EVENT", severity: str = "INFO")
 
 
 def _assert_owner(dep: LocalDeployment, owner_id: str) -> None:
-    if dep.name and dep.name.startswith("Lab Slot:"):
-        return
-    if dep.owner_id in ("guest-student", None, "") or owner_id in ("guest-student", None, ""):
-        return
-    if dep.owner_id and dep.owner_id != owner_id:
+    """Raise HTTP 403 if *owner_id* is missing, guest, or does not own the deployment."""
+    if (
+        not owner_id
+        or owner_id == "guest-student"
+        or not dep.owner_id
+        or dep.owner_id == "guest-student"
+        or dep.owner_id != owner_id
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to access this deployment.",

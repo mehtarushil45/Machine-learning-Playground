@@ -61,9 +61,27 @@ from app.ml.model_registry import (
     demote_model,
 )
 
-from app.dependencies import get_current_user
+from app.core.security import extract_role_value, validate_safe_id
+from app.dependencies import AdminUser, CurrentUser, get_current_active_user
+from app.ml.resource_ownership import get_ownership
 
-router = APIRouter(tags=["Experiments & Models"], dependencies=[Depends(get_current_user)])
+router = APIRouter(tags=["Experiments & Models"], dependencies=[Depends(get_current_active_user)])
+
+
+def _is_tenant_record_visible(record: Dict[str, Any], current_user: CurrentUser, resource_type: str = "experiment") -> bool:
+    role_val = extract_role_value(getattr(current_user, "role", None)).lower()
+    if role_val in ("platform_owner", "platform_admin"):
+        return True
+    caller_org = str(current_user.organisation_id)
+    rec_org = record.get("organisation_id")
+    if rec_org and str(rec_org) != caller_org:
+        return False
+    rid = record.get("experiment_id") or record.get("model_id")
+    if rid:
+        own = get_ownership(resource_type, str(rid))
+        if own and own.get("org_id") and str(own["org_id"]) != caller_org:
+            return False
+    return True
 
 
 # ===========================================================================
@@ -76,6 +94,7 @@ router = APIRouter(tags=["Experiments & Models"], dependencies=[Depends(get_curr
     response_model=None,
 )
 async def list_experiments_endpoint(
+    current_user: CurrentUser,
     status: Optional[str] = Query(None, description="Filter by status: running|completed|failed"),
     algorithm: Optional[str] = Query(None, description="Filter by algorithm (case-insensitive)"),
     dataset_id: Optional[str] = Query(None, description="Filter by dataset_id"),
@@ -95,11 +114,12 @@ async def list_experiments_endpoint(
             algorithm=algorithm,
             dataset_id=dataset_id,
             problem_type=problem_type,
-            limit=limit + offset,
+            limit=500,
         )
     else:
-        experiments = list_experiments(limit=limit + offset)
+        experiments = list_experiments(limit=500)
 
+    experiments = [e for e in experiments if _is_tenant_record_visible(e, current_user, "experiment")]
     experiments = sort_experiments(experiments, sort_by=sort_by, ascending=ascending)
     page = experiments[offset: offset + limit]
 
@@ -116,13 +136,19 @@ async def list_experiments_endpoint(
     summary="Get full experiment record",
     response_model=None,
 )
-async def get_experiment_endpoint(experiment_id: str) -> Dict[str, Any]:
+async def get_experiment_endpoint(experiment_id: str, current_user: CurrentUser) -> Dict[str, Any]:
     """Return the complete experiment record including the training report."""
+    validate_safe_id(experiment_id, label="experiment_id")
     exp = get_experiment(experiment_id)
     if exp is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Experiment '{experiment_id}' not found.",
+        )
+    if not _is_tenant_record_visible(exp, current_user, "experiment"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: experiment belongs to another organisation.",
         )
     return exp
 
@@ -132,8 +158,21 @@ async def get_experiment_endpoint(experiment_id: str) -> Dict[str, Any]:
     summary="Delete an experiment",
     response_model=None,
 )
-async def delete_experiment_endpoint(experiment_id: str) -> Dict[str, Any]:
+async def delete_experiment_endpoint(experiment_id: str, current_user: CurrentUser) -> Dict[str, Any]:
     """Permanently delete an experiment directory (completed or failed only)."""
+    validate_safe_id(experiment_id, label="experiment_id")
+    role_val = extract_role_value(getattr(current_user, "role", None)).lower()
+    if role_val in ("viewer", "learner"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Role '{role_val}' does not have permission to delete experiments.",
+        )
+    exp = get_experiment(experiment_id)
+    if exp is not None and not _is_tenant_record_visible(exp, current_user, "experiment"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: experiment belongs to another organisation.",
+        )
     try:
         deleted = delete_experiment(experiment_id)
     except ValueError as exc:
@@ -159,6 +198,7 @@ async def delete_experiment_endpoint(experiment_id: str) -> Dict[str, Any]:
     response_model=None,
 )
 async def get_leaderboard(
+    current_user: CurrentUser,
     metric: str = Query("accuracy", description="Ranking metric"),
     problem_type: Optional[str] = Query(None),
     algorithm: Optional[str] = Query(None),
@@ -169,7 +209,7 @@ async def get_leaderboard(
     include_archived: bool = Query(False),
 ) -> Dict[str, Any]:
     """Return a ranked leaderboard of models by the specified metric."""
-    return generate_leaderboard(
+    result = generate_leaderboard(
         metric=metric,
         problem_type=problem_type,
         algorithm=algorithm,
@@ -179,6 +219,12 @@ async def get_leaderboard(
         max_value=max_value,
         include_archived=include_archived,
     )
+    if isinstance(result, dict) and isinstance(result.get("leaderboard"), list):
+        result["leaderboard"] = [
+            entry for entry in result["leaderboard"]
+            if _is_tenant_record_visible(entry, current_user, "model")
+        ]
+    return result
 
 
 @router.get(
@@ -187,6 +233,7 @@ async def get_leaderboard(
     response_model=None,
 )
 async def compare_endpoint(
+    current_user: CurrentUser,
     experiment_ids: Optional[str] = Query(
         None,
         description="Comma-separated experiment IDs to compare",
@@ -198,10 +245,18 @@ async def compare_endpoint(
 ) -> Dict[str, Any]:
     """Compare multiple experiments or models across all metrics dimensions."""
     if experiment_ids:
-        ids = [eid.strip() for eid in experiment_ids.split(",") if eid.strip()]
+        ids = [validate_safe_id(eid.strip(), label="experiment_id") for eid in experiment_ids.split(",") if eid.strip()]
+        for eid in ids:
+            exp = get_experiment(eid)
+            if exp is not None and not _is_tenant_record_visible(exp, current_user, "experiment"):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to requested experiment.")
         return compare_experiments(ids)
     if model_ids:
-        ids = [mid.strip() for mid in model_ids.split(",") if mid.strip()]
+        ids = [validate_safe_id(mid.strip(), label="model_id") for mid in model_ids.split(",") if mid.strip()]
+        for mid in ids:
+            meta = get_model_by_id(mid)
+            if meta is not None and not _is_tenant_record_visible(meta, current_user, "model"):
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to requested model.")
         return compare_models(ids)
     raise HTTPException(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -223,6 +278,7 @@ async def compare_endpoint(
     response_model=None,
 )
 async def list_artifacts_endpoint(
+    current_user: CurrentUser,
     model_id: Optional[str] = Query(None),
     experiment_id: Optional[str] = Query(None),
 ) -> Dict[str, Any]:
@@ -232,6 +288,16 @@ async def list_artifacts_endpoint(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Provide either model_id or experiment_id.",
         )
+    if model_id:
+        validate_safe_id(model_id, label="model_id")
+        meta = get_model_by_id(model_id)
+        if meta is not None and not _is_tenant_record_visible(meta, current_user, "model"):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+    if experiment_id:
+        validate_safe_id(experiment_id, label="experiment_id")
+        exp = get_experiment(experiment_id)
+        if exp is not None and not _is_tenant_record_visible(exp, current_user, "experiment"):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
     return list_artifacts(model_id=model_id, experiment_id=experiment_id)
 
 
@@ -241,11 +307,22 @@ async def list_artifacts_endpoint(
     response_model=None,
 )
 async def validate_artifact_endpoint(
+    current_user: CurrentUser,
     artifact_type: str = Query(..., description="Artifact type to validate"),
     model_id: Optional[str] = Query(None),
     experiment_id: Optional[str] = Query(None),
 ) -> Dict[str, Any]:
     """Check that a specific artifact exists and is well-formed."""
+    if model_id:
+        validate_safe_id(model_id, label="model_id")
+        meta = get_model_by_id(model_id)
+        if meta is not None and not _is_tenant_record_visible(meta, current_user, "model"):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+    if experiment_id:
+        validate_safe_id(experiment_id, label="experiment_id")
+        exp = get_experiment(experiment_id)
+        if exp is not None and not _is_tenant_record_visible(exp, current_user, "experiment"):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
     return validate_artifact(
         artifact_type=artifact_type,
         model_id=model_id,
@@ -259,7 +336,8 @@ async def validate_artifact_endpoint(
     response_model=None,
 )
 async def cleanup_artifacts_endpoint(
+    _: AdminUser,
     dry_run: bool = Query(True, description="If true, report only (no deletion)"),
 ) -> Dict[str, Any]:
-    """Find and optionally delete orphaned artifact files."""
+    """Find and optionally delete orphaned artifact files (administrator only)."""
     return cleanup_orphaned_artifacts(dry_run=dry_run)

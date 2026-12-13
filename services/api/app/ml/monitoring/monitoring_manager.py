@@ -90,6 +90,8 @@ def create_monitor(
     monitoring_name: str,
     config_overrides: Optional[dict] = None,
     created_by: str = "system",
+    owner_id: Optional[str] = None,
+    organisation_id: Optional[str] = None,
 ) -> dict:
     """Create a monitoring config for a deployment.
 
@@ -135,6 +137,8 @@ def create_monitor(
         monitoring_name=monitoring_name,
         created_by=created_by,
         created_from_deployment_state=created_from_deployment_state,
+        owner_id=owner_id,
+        organisation_id=organisation_id,
     )
 
     # Apply overrides (must not override monitoring_id, model_id, etc.)

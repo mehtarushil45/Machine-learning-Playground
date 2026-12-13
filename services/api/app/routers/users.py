@@ -77,19 +77,36 @@ async def get_my_activity(
     return summary.get("recent_events", [])[:limit]
 
 
+async def _assert_same_org_user(
+    db: AsyncSession,
+    ctx: WorkspaceContext,
+    target_user_id: str,
+) -> dict:
+    """Fetch user profile and verify tenant isolation against caller's org."""
+    from app.ml.user_directory import get_user_profile as _get
+
+    try:
+        profile = await _get(db, target_user_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid user identifier.")
+    if profile is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+    if not ctx.is_platform_owner and str(profile.get("organisation_id")) != ctx.organisation_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: cannot access or modify users in another organisation.",
+        )
+    return profile
+
+
 @router.get("/{user_id}", summary="Get user profile", response_model=dict)
 async def get_user_profile(
     user_id: str,
     db: DBSession,
     ctx: WorkspaceContext = require_permission("workspace:read"),
 ) -> dict:
-    """Return a user's profile within the workspace context."""
-    from app.ml.user_directory import get_user_profile as _get
-
-    profile = await _get(db, user_id)
-    if profile is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
-    return profile
+    """Return a user's profile within the caller's organisation."""
+    return await _assert_same_org_user(db, ctx, user_id)
 
 
 @router.post("/{user_id}/suspend", summary="Suspend user", response_model=dict)
@@ -99,9 +116,10 @@ async def suspend_user(
     ctx: WorkspaceContext = require_permission("org:manage"),
     reason: str = Query(""),
 ) -> dict:
-    """Deactivate a user account (org admin only)."""
+    """Deactivate a user account (org admin within own organisation only)."""
     from app.ml.user_directory import suspend_user as _suspend
 
+    await _assert_same_org_user(db, ctx, user_id)
     try:
         return await _suspend(db, user_id, ctx.user_id, reason=reason)
     except KeyError as exc:
@@ -114,9 +132,10 @@ async def restore_user(
     db: DBSession,
     ctx: WorkspaceContext = require_permission("org:manage"),
 ) -> dict:
-    """Reactivate a suspended user account (org admin only)."""
+    """Reactivate a suspended user account (org admin within own organisation only)."""
     from app.ml.user_directory import restore_user as _restore
 
+    await _assert_same_org_user(db, ctx, user_id)
     try:
         return await _restore(db, user_id, ctx.user_id)
     except KeyError as exc:
