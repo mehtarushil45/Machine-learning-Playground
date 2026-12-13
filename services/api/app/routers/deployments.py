@@ -454,6 +454,104 @@ async def v6a_list_deployments(
     return {"total": len(records), "deployments": records}
 
 
+# ---------------------------------------------------------------------------
+# V6A: Endpoint management (registered before /v6a/{deployment_id})
+# ---------------------------------------------------------------------------
+
+@router.post(
+    "/v6a/endpoints",
+    status_code=status.HTTP_201_CREATED,
+    summary="[V6A] Register a new endpoint",
+)
+async def v6a_register_endpoint(
+    body: V6ARegisterEndpointRequest,
+) -> Dict[str, Any]:
+    """Register a V6A endpoint record.
+
+    Endpoints are governance metadata describing the logical service entry point
+    for a deployment. This does not bind an actual HTTP server.
+    """
+    record = body.model_dump()
+    record["tags"] = record.get("tags") or []
+    try:
+        ep_id = register_endpoint(record)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        )
+    ep = get_endpoint(ep_id)
+    return ep or {"endpoint_id": ep_id}
+
+
+@router.get(
+    "/v6a/endpoints",
+    summary="[V6A] List all endpoints",
+)
+async def v6a_list_endpoints(
+    ep_status: Optional[str] = None,
+    model_family: Optional[str] = None,
+    limit: int = 50,
+) -> Dict[str, Any]:
+    """List V6A endpoint summaries with optional filters."""
+    records = list_endpoints(status=ep_status, model_family=model_family, limit=limit)
+    return {"total": len(records), "endpoints": records}
+
+
+@router.get(
+    "/v6a/endpoints/{endpoint_id}",
+    summary="[V6A] Get endpoint by ID",
+)
+async def v6a_get_endpoint(endpoint_id: str) -> Dict[str, Any]:
+    """Return the full V6A endpoint record."""
+    ep = get_endpoint(endpoint_id)
+    if ep is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Endpoint '{endpoint_id}' not found.",
+        )
+    return ep
+
+
+@router.patch(
+    "/v6a/endpoints/{endpoint_id}/status",
+    summary="[V6A] Update endpoint status",
+)
+async def v6a_update_endpoint_status(
+    endpoint_id: str,
+    body: V6AUpdateEndpointStatusRequest,
+) -> Dict[str, Any]:
+    """Update the status of a V6A endpoint (PENDING | ACTIVE | INACTIVE | DEPRECATED)."""
+    try:
+        return update_ep_status(endpoint_id, body.status)
+    except KeyError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Endpoint '{endpoint_id}' not found.",
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        )
+
+
+@router.post(
+    "/v6a/endpoints/{endpoint_id}/deprecate",
+    summary="[V6A] Deprecate endpoint",
+)
+async def v6a_deprecate_endpoint(endpoint_id: str) -> Dict[str, Any]:
+    """Permanently mark a V6A endpoint as DEPRECATED.
+
+    A DEPRECATED endpoint cannot be reactivated.
+    """
+    try:
+        return deprecate_endpoint(endpoint_id)
+    except KeyError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Endpoint '{endpoint_id}' not found.",
+        )
+
+
 @router.get(
     "/v6a/{deployment_id}",
     summary="[V6A] Get full deployment record",
@@ -702,104 +800,6 @@ async def v6a_get_deployment_endpoint(deployment_id: str) -> Dict[str, Any]:
             detail=f"No endpoint found for V6A deployment '{deployment_id}'.",
         )
     return ep
-
-
-# ---------------------------------------------------------------------------
-# V6A: Endpoint management
-# ---------------------------------------------------------------------------
-
-@router.post(
-    "/v6a/endpoints",
-    status_code=status.HTTP_201_CREATED,
-    summary="[V6A] Register a new endpoint",
-)
-async def v6a_register_endpoint(
-    body: V6ARegisterEndpointRequest,
-) -> Dict[str, Any]:
-    """Register a V6A endpoint record.
-
-    Endpoints are governance metadata describing the logical service entry point
-    for a deployment. This does not bind an actual HTTP server.
-    """
-    record = body.model_dump()
-    record["tags"] = record.get("tags") or []
-    try:
-        ep_id = register_endpoint(record)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
-        )
-    ep = get_endpoint(ep_id)
-    return ep or {"endpoint_id": ep_id}
-
-
-@router.get(
-    "/v6a/endpoints",
-    summary="[V6A] List all endpoints",
-)
-async def v6a_list_endpoints(
-    ep_status: Optional[str] = None,
-    model_family: Optional[str] = None,
-    limit: int = 50,
-) -> Dict[str, Any]:
-    """List V6A endpoint summaries with optional filters."""
-    records = list_endpoints(status=ep_status, model_family=model_family, limit=limit)
-    return {"total": len(records), "endpoints": records}
-
-
-@router.get(
-    "/v6a/endpoints/{endpoint_id}",
-    summary="[V6A] Get endpoint by ID",
-)
-async def v6a_get_endpoint(endpoint_id: str) -> Dict[str, Any]:
-    """Return the full V6A endpoint record."""
-    ep = get_endpoint(endpoint_id)
-    if ep is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Endpoint '{endpoint_id}' not found.",
-        )
-    return ep
-
-
-@router.patch(
-    "/v6a/endpoints/{endpoint_id}/status",
-    summary="[V6A] Update endpoint status",
-)
-async def v6a_update_endpoint_status(
-    endpoint_id: str,
-    body: V6AUpdateEndpointStatusRequest,
-) -> Dict[str, Any]:
-    """Update the status of a V6A endpoint (PENDING | ACTIVE | INACTIVE | DEPRECATED)."""
-    try:
-        return update_ep_status(endpoint_id, body.status)
-    except KeyError:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Endpoint '{endpoint_id}' not found.",
-        )
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
-        )
-
-
-@router.post(
-    "/v6a/endpoints/{endpoint_id}/deprecate",
-    summary="[V6A] Deprecate endpoint",
-)
-async def v6a_deprecate_endpoint(endpoint_id: str) -> Dict[str, Any]:
-    """Permanently mark a V6A endpoint as DEPRECATED.
-
-    A DEPRECATED endpoint cannot be reactivated.
-    """
-    try:
-        return deprecate_endpoint(endpoint_id)
-    except KeyError:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Endpoint '{endpoint_id}' not found.",
-        )
 
 
 # ============================================================================

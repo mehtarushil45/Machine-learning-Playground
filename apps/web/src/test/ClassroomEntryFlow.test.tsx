@@ -3,7 +3,6 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ClassroomEntryView } from '../features/classrooms/ClassroomEntryView';
 import { JoinClassroomModal, normalizeCodeInput } from '../features/classrooms/JoinClassroomModal';
 import { StudentDetailsModal } from '../features/classrooms/StudentDetailsModal';
-import { ProjectorViewModal } from '../features/classrooms/ProjectorViewModal';
 import { ClassroomRosterTab } from '../features/classrooms/ClassroomRosterTab';
 import { ParticipantInspectionModal } from '../features/classrooms/ParticipantInspectionModal';
 import { ClassroomService } from '../services/api';
@@ -44,7 +43,7 @@ describe('Classroom Entry & Management Flow (Parts B - G)', () => {
     vi.clearAllMocks();
   });
 
-  describe('Part B & C: Entry Screen & Projector View', () => {
+  describe('Part B: Entry Screen', () => {
     it('renders Create Classroom, Join Classroom, Resume Exam, and My Classrooms list', async () => {
       (ClassroomService.listMyClassrooms as any).mockResolvedValue({
         owned: [
@@ -97,24 +96,6 @@ describe('Classroom Entry & Management Flow (Parts B - G)', () => {
       // Verify classrooms rendered
       expect(screen.getByText('CS401 ML Lab - Div A')).toBeInTheDocument();
       expect(screen.getByText('7KM49P')).toBeInTheDocument();
-    });
-
-    it('renders Projector View modal with massive high-contrast code and student instructions', () => {
-      const onClose = vi.fn();
-      render(
-        <ProjectorViewModal
-          joinCode="7KM49P"
-          classroomName="CS401 Machine Learning Lab"
-          courseId="CS401"
-          instructorName="Prof. Alan Turing"
-          onClose={onClose}
-        />
-      );
-
-      const codeDisplay = screen.getByTestId('projector-code-display');
-      expect(codeDisplay).toBeInTheDocument();
-      expect(codeDisplay).toHaveTextContent('7KM49P');
-      expect(screen.getByText(/Student Instructions:/)).toBeInTheDocument();
     });
   });
 

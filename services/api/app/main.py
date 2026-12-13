@@ -22,8 +22,17 @@ from typing import Any, cast
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 
 from app.middleware.blacklist import TokenBlacklistMiddleware
+from app.middleware.request_id import (
+    RequestIDMiddleware,
+    configure_structlog,
+    register_request_id_exception_handlers,
+    setup_celery_request_id_signals,
+)
+from app.rate_limiter import custom_rate_limit_exceeded_handler, limiter
 from app.redis_client import close_redis, ping_redis
 
 from app.routers import auth, classrooms, datasets, deployments, experiments, health, jobs, models, notifications, pipelines, predictions, algorithms
@@ -91,6 +100,18 @@ _allowed_origins: list[str] = (
     else _default_origins
 )
 
+configure_structlog()
+setup_celery_request_id_signals()
+
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, cast(Any, custom_rate_limit_exceeded_handler))
+register_request_id_exception_handlers(app)
+
+# Starlette runs middlewares in reverse registration order (last added runs first):
+# CORSMiddleware -> RequestIDMiddleware -> TokenBlacklistMiddleware -> SlowAPIMiddleware
+app.add_middleware(SlowAPIMiddleware)
+app.add_middleware(TokenBlacklistMiddleware)
+app.add_middleware(RequestIDMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
@@ -99,29 +120,6 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["Set-Cookie"],  # ← Let browser JS see Set-Cookie in preflight
 )
-app.add_middleware(TokenBlacklistMiddleware)
-
-# ── Request ID & Contextual Logging Middleware ─────────────────────────────
-from app.middleware.request_id import (
-    RequestIDMiddleware,
-    configure_structlog,
-    register_request_id_exception_handlers,
-    setup_celery_request_id_signals,
-)
-
-configure_structlog()
-setup_celery_request_id_signals()
-app.add_middleware(RequestIDMiddleware)
-register_request_id_exception_handlers(app)
-
-# ── SlowAPI Rate Limiting ─────────────────────────────────────────────────────
-from slowapi.errors import RateLimitExceeded
-from slowapi.middleware import SlowAPIMiddleware
-from app.rate_limiter import limiter, custom_rate_limit_exceeded_handler
-
-app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, cast(Any, custom_rate_limit_exceeded_handler))
-app.add_middleware(SlowAPIMiddleware)
 
 # ── Routers ───────────────────────────────────────────────────────────────────
 # All application routes are served under /api/v1 to match the frontend contract.

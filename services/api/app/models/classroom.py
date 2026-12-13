@@ -58,7 +58,7 @@ class Classroom(UUIDPrimaryKeyMixin, TimeStampMixin, Base):
         ForeignKey("courses.id", ondelete="CASCADE"), nullable=True, index=True
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
-    code: Mapped[str] = mapped_column(String(50), unique=False, nullable=True, index=True)
+    code: Mapped[Optional[str]] = mapped_column(String(50), unique=False, nullable=True, index=True)
     term: Mapped[str] = mapped_column(String(100), nullable=False, default="Fall 2026")
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     join_code: Mapped[Optional[str]] = mapped_column(String(16), unique=True, nullable=True, index=True)

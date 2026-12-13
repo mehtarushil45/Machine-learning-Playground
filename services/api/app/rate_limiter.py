@@ -39,7 +39,7 @@ def get_jwt_sub_or_ip(request: Request) -> str:
         try:
             payload = jwt.decode(
                 token,
-                settings.secret_key,
+                settings.secret_key.get_secret_value(),
                 algorithms=["HS256"],
                 options={"verify_exp": True},
             )

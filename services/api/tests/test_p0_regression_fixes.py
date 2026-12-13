@@ -4,10 +4,8 @@
 3. Training job execution with study_hours regression pipeline.
 """
 
-from unittest.mock import AsyncMock, MagicMock, patch
-import os
+from unittest.mock import MagicMock, patch
 import pytest
-from fastapi import HTTPException
 
 from app.schemas.job import TrainingRequest
 from app.services.job_service import job_service
@@ -44,8 +42,10 @@ async def test_get_dataset_profile_resolves_via_find_dataset_path(tmp_path, monk
     mock_user = MagicMock()
     mock_user.organisation_id = "00000000-0000-0000-0000-000000000000"
 
-    # Mock find_dataset_path to return our temp file
-    with patch("services.worker.core.dataset_loader.find_dataset_path", return_value=str(csv_file)):
+    # Mock find_dataset_path to return our temp file across bound imports
+    with patch("services.worker.core.dataset_loader.find_dataset_path", return_value=str(csv_file)), \
+         patch("app.ml.dataset_loader.find_dataset_path", return_value=str(csv_file)), \
+         patch("app.services.job_service.find_dataset_path", return_value=str(csv_file)):
         profile = await get_dataset_profile("test-uuid-minio", current_user=mock_user)
         assert profile.dataset_id == "test-uuid-minio"
         assert profile.row_count == 3
@@ -68,6 +68,9 @@ async def test_create_training_job_regression_study_hours(tmp_path, monkeypatch)
     df.to_csv(str(csv_file), index=False)
 
     with patch("services.worker.core.dataset_loader.find_dataset_path", return_value=str(csv_file)), \
+         patch("app.ml.dataset_loader.find_dataset_path", return_value=str(csv_file)), \
+         patch("app.services.job_service.find_dataset_path", return_value=str(csv_file)), \
+         patch("app.services.job_service.is_redis_available", return_value=True), \
          patch("services.worker.tasks.training_task.execute_ml_training_job.delay") as mock_delay:
         req = TrainingRequest(
             dataset_id="test-study-hours-ds",

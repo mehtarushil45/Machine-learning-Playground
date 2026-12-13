@@ -8,7 +8,7 @@ import uuid
 import enum
 
 from sqlalchemy import BigInteger, ForeignKey, Integer, String, Text
-from sqlalchemy.orm import Mapped, foreign, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
 from app.models.base import TimeStampMixin, UUIDPrimaryKeyMixin
@@ -48,15 +48,15 @@ class Dataset(UUIDPrimaryKeyMixin, TimeStampMixin, Base):
         nullable=False,
         index=True,
     )
-    user_id: Mapped[uuid.UUID] = mapped_column(
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"),
-        nullable=False,
+        nullable=True,
         index=True,
     )
 
     # ── Relationships ─────────────────────────────────────────────────────────
     organisation: Mapped["Organisation"] = relationship(back_populates="datasets")  # type: ignore[name-defined]  # noqa: F821
-    created_by: Mapped["User"] = relationship("User", back_populates="datasets")  # type: ignore[name-defined]  # noqa: F821
+    created_by: Mapped["User | None"] = relationship("User", back_populates="datasets")  # type: ignore[name-defined]  # noqa: F821
     jobs: Mapped[list["Job"]] = relationship("Job", back_populates="dataset")  # type: ignore[name-defined]  # noqa: F821
 
     def __repr__(self) -> str:

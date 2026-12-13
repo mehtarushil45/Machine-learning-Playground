@@ -50,6 +50,7 @@ Sprint 4 config keys consumed (all optional, backward-compatible):
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from datetime import datetime, timezone
 import logging
 import os
@@ -297,7 +298,12 @@ def execute_ml_training_pipeline_sync(
         valid_mask = target_series.notna()
         if not valid_mask.all() and valid_mask.sum() >= 2:
             logger.info("Dropping %d rows with missing target values", int((~valid_mask).sum()))
-            ctx.dataframe = ctx.dataframe[valid_mask].copy()
+            filtered_df = ctx.dataframe[valid_mask].copy()
+            ctx = dataclasses.replace(
+                ctx,
+                dataframe=filtered_df,
+                row_count=len(filtered_df),
+            )
 
         X: Any = ctx.dataframe[ctx.feature_columns]
         class_labels: Optional[List[str]] = None

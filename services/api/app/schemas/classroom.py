@@ -50,9 +50,9 @@ class ClassroomResponse(BaseModel):
 
     id: UUID
     organisation_id: UUID
-    course_id: UUID
+    course_id: Optional[UUID] = None
     name: str
-    code: str
+    code: Optional[str] = None
     term: str
     faculty_id: UUID
     is_active: bool

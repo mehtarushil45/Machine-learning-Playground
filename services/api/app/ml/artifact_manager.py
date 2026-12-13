@@ -36,6 +36,7 @@ import json
 import logging
 import os
 import shutil
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -114,7 +115,7 @@ def save_artifact(
         )
 
     path = os.path.join(target_dir, filename)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{uuid.uuid4().hex}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2, default=str)
     os.replace(tmp, path)
@@ -219,18 +220,48 @@ def cleanup_orphaned_artifacts(dry_run: bool = True) -> Dict[str, Any]:
     total_bytes = 0
     deleted: List[str] = []
 
-    # ── Known model IDs from registry index ──────────────────────────────────
-    known_model_ids: set = _known_registry_model_ids()
+    # ── Known models from registry index ──────────────────────────────────
+    index_entries = _load_registry_index_entries()
+    known_model_ids: set = {e.get("model_id") for e in index_entries if e.get("model_id")}
+    known_job_ids: set = {str(e.get("job_id")) for e in index_entries if e.get("job_id")}
+    known_prefixes: set = set()
+    for mid in known_model_ids:
+        known_prefixes.add(mid)
+        stripped_model = mid[6:] if mid.startswith("model-") else mid
+        known_prefixes.add(stripped_model)
+        known_prefixes.add(stripped_model[5:] if stripped_model.startswith("exec-") else stripped_model)
+    for jid in known_job_ids:
+        known_prefixes.add(jid)
+        known_prefixes.add(jid[5:] if jid.startswith("exec-") else jid)
+
+    known_paths: set = set()
+    for entry in index_entries:
+        raw_path = entry.get("model_path")
+        if raw_path:
+            known_paths.add(os.path.abspath(str(raw_path)))
 
     # ── Scan models directory for .joblib files ───────────────────────────────
     if os.path.exists(_MODELS_DIR):
         for fname in os.listdir(_MODELS_DIR):
             if fname.endswith(".joblib"):
                 full_path = os.path.join(_MODELS_DIR, fname)
-                # Check if the job_id prefix matches any known model
-                # Naming convention: <job_id>_<algo>.joblib
-                job_prefix = fname.split("_")[0] if "_" in fname else fname
-                if not any(job_prefix in mid for mid in known_model_ids):
+                if os.path.abspath(full_path) in known_paths:
+                    continue
+                stem = fname[:-7]
+                base_id = stem.split("_")[0] if "_" in stem else stem
+                norm_base = base_id[6:] if base_id.startswith("model-") else base_id
+                norm_base_exec = norm_base[5:] if norm_base.startswith("exec-") else norm_base
+                is_known = any(
+                    prefix and (
+                        base_id == prefix
+                        or base_id.startswith(prefix)
+                        or prefix.startswith(base_id)
+                        or norm_base.startswith(prefix)
+                        or norm_base_exec.startswith(prefix)
+                    )
+                    for prefix in known_prefixes
+                )
+                if not is_known:
                     size = _safe_size(full_path)
                     orphaned_binaries.append(full_path)
                     if not dry_run:
@@ -477,16 +508,20 @@ def _delete_model_binary(model_id: Optional[str]) -> bool:
     return True
 
 
-def _known_registry_model_ids() -> set:
+def _load_registry_index_entries() -> List[Dict[str, Any]]:
     index_path = os.path.join(_REGISTRY_DIR, "index.json")
     if not os.path.exists(index_path):
-        return set()
+        return []
     try:
         with open(index_path, "r", encoding="utf-8") as fh:
             index = json.load(fh)
-        return {e.get("model_id") for e in index if e.get("model_id")}
+        return index if isinstance(index, list) else []
     except Exception:
-        return set()
+        return []
+
+
+def _known_registry_model_ids() -> set:
+    return {e.get("model_id") for e in _load_registry_index_entries() if e.get("model_id")}
 
 
 def _safe_size(path: str) -> int:
