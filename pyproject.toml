@@ -24,7 +24,7 @@ markers = [
 ]
 
 [tool.pyright]
-include = ["services"]
+include = ["services", "scripts"]
 exclude = [
     "**/__pycache__",
     "**/.venv",

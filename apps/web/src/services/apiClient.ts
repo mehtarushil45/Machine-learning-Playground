@@ -72,9 +72,33 @@ export function resolveApiBase(): string {
     if (typeof window !== 'undefined' && envUrl.includes('localhost:8000')) {
       return envUrl.replace(/https?:\/\/localhost:8000/i, '') || '/api/v1'
     }
-    return envUrl.endsWith('/') ? envUrl.slice(0, -1) : envUrl
+    const normalized = envUrl.endsWith('/') ? envUrl.slice(0, -1) : envUrl
+    // If caller set a bare origin (e.g. https://api.example.com), append the FastAPI /api/v1 prefix
+    if (/^https?:\/\/[^/]+$/i.test(normalized)) {
+      return `${normalized}/api/v1`
+    }
+    return normalized
   }
   return '/api/v1'
+}
+
+export async function extractAuthResponseError(res: Response, fallbackPrefix: string): Promise<string> {
+  const contentType = res.headers?.get?.('content-type')?.toLowerCase() ?? ''
+  if (res.status === 405 || contentType.includes('text/html')) {
+    const apiBase = resolveApiBase()
+    if (apiBase.startsWith('/')) {
+      return (
+        `${fallbackPrefix} (${res.status}): Authentication API is not configured or unreachable on this host. ` +
+        'Set VITE_API_BASE_URL to your deployed FastAPI backend URL (including /api/v1), or run the local API server on port 8000.'
+      )
+    }
+    return `${fallbackPrefix} (${res.status}): Received unexpected ${contentType || 'response'} from ${apiBase}. Check that VITE_API_BASE_URL ends with /api/v1.`
+  }
+  const errData = (await res.json().catch(() => ({}))) as { detail?: unknown }
+  if (typeof errData.detail === 'string' && errData.detail.trim()) {
+    return errData.detail
+  }
+  return `${fallbackPrefix} (${res.status})`
 }
 
 export class ApiClient {

@@ -23,7 +23,6 @@ from app.admin import (
     get_audit_logs,
     get_feature_flag,
     get_maintenance_config,
-    get_operations_dashboard,
     get_platform_metadata,
     get_platform_settings,
     list_active_workers,
@@ -38,7 +37,13 @@ from app.admin import (
 from app.admin.feature_flags import update_feature_flag
 from app.admin.maintenance_manager import get_maintenance_history, is_read_only_active
 from app.admin.notification_manager import dismiss_notification, get_all_notifications
-from app.admin.operations_manager import cancel_job, get_failed_jobs, get_running_jobs, retry_job
+from app.admin.operations_manager import (
+    cancel_job,
+    get_failed_jobs_live,
+    get_operations_dashboard_live,
+    get_running_jobs_live,
+    retry_job,
+)
 from app.admin.security_manager import get_security_events
 
 from app.schemas.admin import (
@@ -84,7 +89,7 @@ async def read_platform_settings() -> PlatformSettings:
 async def read_admin_dashboard(db: AsyncSession = Depends(get_db)) -> Dict[str, Any]:
     """Unified admin dashboard: analytics + operations + security + maintenance."""
     analytics = await generate_global_analytics(db)
-    ops = get_operations_dashboard()
+    ops = await get_operations_dashboard_live(db)
     security = get_security_summary()
     maintenance = get_maintenance_config()
     return {
@@ -100,8 +105,8 @@ async def read_admin_dashboard(db: AsyncSession = Depends(get_db)) -> Dict[str, 
 # ── Operations ─────────────────────────────────────────────────────────────────
 
 @router.get("/operations/dashboard", response_model=OperationsDashboard, summary="Operations dashboard")
-async def read_operations_dashboard() -> OperationsDashboard:
-    return get_operations_dashboard()
+async def read_operations_dashboard(db: AsyncSession = Depends(get_db)) -> OperationsDashboard:
+    return await get_operations_dashboard_live(db)
 
 
 @router.get("/operations/workers", response_model=List[WorkerStatus], summary="List active workers")
@@ -110,13 +115,13 @@ async def read_active_workers() -> List[WorkerStatus]:
 
 
 @router.get("/operations/jobs/running", response_model=List[Dict[str, Any]], summary="Running jobs")
-async def read_running_jobs() -> List[Dict[str, Any]]:
-    return get_running_jobs()
+async def read_running_jobs(db: AsyncSession = Depends(get_db)) -> List[Dict[str, Any]]:
+    return await get_running_jobs_live(db)
 
 
 @router.get("/operations/jobs/failed", response_model=List[Dict[str, Any]], summary="Failed jobs")
-async def read_failed_jobs() -> List[Dict[str, Any]]:
-    return get_failed_jobs()
+async def read_failed_jobs(db: AsyncSession = Depends(get_db)) -> List[Dict[str, Any]]:
+    return await get_failed_jobs_live(db)
 
 
 @router.post(

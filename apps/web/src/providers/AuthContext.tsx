@@ -23,7 +23,12 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { getInMemoryAccessToken, resolveApiBase, setInMemoryAccessToken } from '../services/apiClient'
+import {
+  extractAuthResponseError,
+  getInMemoryAccessToken,
+  resolveApiBase,
+  setInMemoryAccessToken,
+} from '../services/apiClient'
 import { queryClient } from './queryClient'
 import {
   AuthContext,
@@ -178,10 +183,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     })
 
     if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { detail?: string }
-      const error: Error & { status?: number; headers?: Headers } = new Error(
-        err.detail ?? `Login failed (${res.status})`
-      )
+      const detail = await extractAuthResponseError(res, 'Login failed')
+      const error: Error & { status?: number; headers?: Headers } = new Error(detail)
       error.status = res.status
       error.headers = res.headers
       throw error
@@ -228,8 +231,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
 
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        throw new Error(err.detail ?? `Authentication with ${provider} failed (${res.status})`)
+        throw new Error(await extractAuthResponseError(res, `Authentication with ${provider} failed`))
       }
 
       const resData = await res.json().catch(() => ({}))
@@ -264,10 +266,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       body: JSON.stringify({ email: email.trim().toLowerCase() }),
     })
 
-    const data = await res.json().catch(() => ({}))
     if (!res.ok) {
-      throw new Error(data.detail ?? `Failed to send reset link (${res.status})`)
+      throw new Error(await extractAuthResponseError(res, 'Failed to send reset link'))
     }
+    const data = await res.json().catch(() => ({}))
     return data.message || 'If an account exists with that email, instructions have been sent.'
   }, [])
 
@@ -283,10 +285,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       body: JSON.stringify({ token: token.trim(), new_password: newPassword }),
     })
 
-    const data = await res.json().catch(() => ({}))
     if (!res.ok) {
-      throw new Error(data.detail ?? `Password reset failed (${res.status})`)
+      throw new Error(await extractAuthResponseError(res, 'Password reset failed'))
     }
+    const data = await res.json().catch(() => ({}))
     return data.message || 'Password reset successfully. You can now log in.'
   }, [])
 
@@ -302,10 +304,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       body: JSON.stringify({ email: email.trim().toLowerCase() }),
     })
 
-    const data = await res.json().catch(() => ({}))
     if (!res.ok) {
-      throw new Error(data.detail ?? `Failed to resend verification link (${res.status})`)
+      throw new Error(await extractAuthResponseError(res, 'Failed to resend verification link'))
     }
+    const data = await res.json().catch(() => ({}))
     return data.message || 'Verification link sent. Please check your inbox.'
   }, [])
 

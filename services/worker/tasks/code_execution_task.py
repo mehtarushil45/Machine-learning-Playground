@@ -354,8 +354,19 @@ def execute_code_sandbox(
         env["MKL_NUM_THREADS"] = "2"
         env["NUMEXPR_NUM_THREADS"] = "2"
 
+        from app.core.sandbox_runner import build_execution_command, resolve_sandbox_mode
+
+        sandbox_mode = resolve_sandbox_mode()
+        exec_argv, exec_cwd = build_execution_command(
+            sandbox,
+            code_path,
+            mode=sandbox_mode,
+            memory_limit_mb=_MEMORY_LIMIT_MB,
+            env=env,
+        )
+
         preexec = None
-        if sys.platform != "win32":
+        if sandbox_mode == "subprocess" and sys.platform != "win32":
             def _preexec_sandbox():
                 os.setsid()
                 try:
@@ -371,11 +382,11 @@ def execute_code_sandbox(
             kwargs["preexec_fn"] = preexec
 
         proc = subprocess.Popen(
-            [sys.executable, code_path],
+            exec_argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            cwd=sandbox,
-            env=env,
+            cwd=exec_cwd,
+            env=env if sandbox_mode == "subprocess" else None,
             text=True,
             bufsize=1,
             **kwargs,

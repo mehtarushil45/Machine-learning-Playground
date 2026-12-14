@@ -10,13 +10,8 @@ import os
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "services", "api")))
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "services", "api", "app")))
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
-if hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(encoding="utf-8")
-
 from fastapi.testclient import TestClient
-from main import app
+from app.main import app
 from app.services.learning_rules import (
     compute_cramers_v_from_contingency,
     compute_baseline_metric,
@@ -196,6 +191,11 @@ def verify_part_f_telemetry(client: TestClient):
     assert res_sig.status_code == 200
 
 def main():
+    for _stream in (sys.stdout, sys.stderr):
+        _reconfigure = getattr(_stream, "reconfigure", None)
+        if callable(_reconfigure):
+            _reconfigure(encoding="utf-8")
+
     with TestClient(app) as client:
         verify_part_a_inventory()
         verify_part_b_heads_up_rules(client)

@@ -17,14 +17,13 @@ from app.schemas.admin import PlatformSettings
 def get_platform_settings() -> PlatformSettings:
     """Return the global platform settings, evaluated at call time."""
     max_mb = settings.max_upload_size_bytes // (1024 * 1024)
-    env = settings.database_url.split("://")[0].replace("+asyncpg", "")
     return PlatformSettings(
         platform_name="Enterprise ML Platform",
         version="7B.2",
-        environment=env,
+        environment=settings.app_env,
         max_upload_size_mb=max_mb,
-        allow_public_registrations=False,
-        require_email_verification=True,
+        allow_public_registrations=True,
+        require_email_verification=False,
         default_storage_quota_gb=100,
     )
 

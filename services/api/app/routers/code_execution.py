@@ -653,21 +653,28 @@ ENABLE_INTERACTIVE_TERMINAL: bool = False
 
 @router.get("/terminal/status", summary="Get interactive terminal capability status")
 async def get_terminal_status() -> dict:
-    """Return status of interactive PTY terminal capability.
-    
-    Reports security gate status honestly according to platform security policy.
-    """
+    """Return truthful live security and container sandbox status."""
+    from app.core.sandbox_runner import get_isolation_capabilities
+
+    caps = get_isolation_capabilities()
+    pty_allowed = bool(ENABLE_INTERACTIVE_TERMINAL and caps["effective_mode"] == "container")
     return {
-        "enabled": ENABLE_INTERACTIVE_TERMINAL,
-        "status": "blocked",
-        "reason": "DEPLOYMENT BLOCKER: Containerized network and filesystem namespace isolation (gVisor/ephemeral container sandbox) must be configured before arbitrary PTY shell execution is permitted.",
+        "enabled": pty_allowed,
+        "status": "ready" if pty_allowed else "blocked",
+        "reason": (
+            caps["error"]
+            or "Interactive PTY terminal remains disabled unless explicitly enabled inside container sandbox mode."
+            if not pty_allowed
+            else "Container sandbox active."
+        ),
+        "isolation": caps,
         "checks": {
-            "secrets_scrubbed": True,
-            "database_network_isolated": False,
-            "redis_network_isolated": False,
-            "minio_network_isolated": False,
-            "internet_egress_isolated": False,
-            "filesystem_jail_isolated": False,
+            "secrets_scrubbed": caps["secrets_scrubbed"],
+            "database_network_isolated": caps["network_isolated"],
+            "redis_network_isolated": caps["network_isolated"],
+            "minio_network_isolated": caps["network_isolated"],
+            "internet_egress_isolated": caps["network_isolated"],
+            "filesystem_jail_isolated": caps["filesystem_jail_isolated"],
         },
     }
 

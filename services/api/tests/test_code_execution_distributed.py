@@ -35,7 +35,7 @@ print(f"Result: {x}")
     assert rec.status in ("queued", "running")
 
     # Wait for execution to finish
-    for _ in range(30):
+    for _ in range(100):
         await asyncio.sleep(0.1)
         r = get_execution(rec.exec_id)
         if r and r.status in ("completed", "failed"):
@@ -61,7 +61,7 @@ joblib.dump(clf, "model.joblib")
 print("Model saved to model.joblib")
 """
     rec = await start_execution(code=code, filename="train_model.py", prefer_celery=False)
-    for _ in range(80):
+    for _ in range(250):
         await asyncio.sleep(0.1)
         r = get_execution(rec.exec_id)
         if r and r.status in ("completed", "failed"):

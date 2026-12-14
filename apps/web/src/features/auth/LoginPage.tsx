@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { User, Lock, Eye, EyeOff, Loader2, AlertCircle, CheckCircle2, Shield, FileText, X } from 'lucide-react';
 import { useAuthContext } from '../../providers/authContextStore';
-import { resolveApiBase } from '../../services/apiClient';
+import { extractAuthResponseError, resolveApiBase } from '../../services/apiClient';
 import { extractErrorMessage } from '../../utils/errorUtils';
 
 interface GoogleOAuthTokenResponse {
@@ -379,8 +379,7 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
           });
 
           if (!regRes.ok) {
-            const errData = await regRes.json().catch(() => ({}));
-            throw new Error(errData.detail || `Registration failed (${regRes.status})`);
+            throw new Error(await extractAuthResponseError(regRes, 'Registration failed'));
           }
 
           // Auto-login after successful registration
@@ -433,10 +432,14 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
         (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GOOGLE_CLIENT_ID) ||
         null;
 
+      let providersHtmlOrMissing = false;
       if (!activeClientId) {
         try {
           const res = await fetch(`${resolveApiBase()}/auth/providers`);
-          if (res.ok) {
+          const ct = res.headers?.get?.('content-type')?.toLowerCase() ?? '';
+          if (ct.includes('text/html') || res.status === 405 || res.status === 404) {
+            providersHtmlOrMissing = true;
+          } else if (res.ok) {
             const data = await res.json().catch(() => null);
             if (data?.google_client_id) {
               activeClientId = data.google_client_id;
@@ -450,7 +453,9 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
 
       if (!activeClientId) {
         setErrorMessage(
-          'Google Sign-In is not configured (missing Google Client ID in VITE_GOOGLE_CLIENT_ID or backend /auth/providers). Please sign in with your email and password.'
+          providersHtmlOrMissing
+            ? 'Google Sign-In is not configured (missing Google Client ID in VITE_GOOGLE_CLIENT_ID and backend /auth/providers is unreachable on this host — configure VITE_API_BASE_URL). Please sign in with your email and password.'
+            : 'Google Sign-In is not configured (missing Google Client ID in VITE_GOOGLE_CLIENT_ID or backend /auth/providers). Please sign in with your email and password.'
         );
         return;
       }

@@ -567,9 +567,30 @@ async def _run_execution(
 
     effective_mem_limit_mb = max(rec.memory_limit_mb, 4096)
 
+    from app.core.sandbox_runner import build_execution_command, resolve_sandbox_mode
+
     try:
+        try:
+            sandbox_mode = resolve_sandbox_mode()
+        except RuntimeError as iso_exc:
+            rec.status = "failed"
+            rec.error = str(iso_exc)
+            rec.finished_at = time.monotonic()
+            await rec._queue.put(f"[ERROR] {rec.error}")
+            await rec._queue.put(None)
+            _finish_project_execution(rec.project_id or "default_project", rec.exec_id)
+            return
+
+        exec_argv, exec_cwd = build_execution_command(
+            sandbox,
+            code_path,
+            mode=sandbox_mode,
+            memory_limit_mb=effective_mem_limit_mb,
+            env=env,
+        )
+
         preexec = None
-        if sys.platform != "win32":
+        if sandbox_mode == "subprocess" and sys.platform != "win32":
             def _preexec_sandbox():
                 os.setsid()
                 try:
@@ -585,11 +606,11 @@ async def _run_execution(
             kwargs["preexec_fn"] = preexec
 
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, code_path,
+            *exec_argv,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            cwd=sandbox,
-            env=env,
+            cwd=exec_cwd,
+            env=env if sandbox_mode == "subprocess" else None,
             **kwargs,
         )
         rec._process = proc

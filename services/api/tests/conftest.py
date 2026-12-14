@@ -49,6 +49,7 @@ def _isolate_test_storage_and_overrides(
     monitoring_dir = uploads_root / "monitoring"
     activity_dir = uploads_root / "activity"
     ownership_dir = uploads_root / "ownership"
+    admin_dir = uploads_root / "admin"
     workspaces_dir = uploads_root / "workspaces"
 
     for directory in (uploads_root, models_dir, registry_dir, experiments_dir, workspaces_dir):
@@ -161,6 +162,20 @@ def _isolate_test_storage_and_overrides(
         monkeypatch,
         "app.ml.resource_ownership",
         {"_ownership_root": lambda: str(ownership_dir)},
+    )
+    _patch_if_imported_or_importable(
+        monkeypatch,
+        "app.admin._storage",
+        {
+            "ADMIN_ROOT": str(admin_dir),
+            "AUDIT_DIR": str(admin_dir / "audit"),
+            "SECURITY_DIR": str(admin_dir / "security"),
+            "BACKUP_DIR": str(admin_dir / "backups"),
+            "NOTIFICATIONS_DIR": str(admin_dir / "notifications"),
+            "FEATURE_FLAGS_DIR": str(admin_dir / "feature_flags"),
+            "MAINTENANCE_DIR": str(admin_dir / "maintenance"),
+            "OPERATIONS_DIR": str(admin_dir / "operations"),
+        },
     )
     _patch_if_imported_or_importable(
         monkeypatch,

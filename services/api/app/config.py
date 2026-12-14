@@ -183,6 +183,12 @@ class Settings(BaseSettings):
     # Set APP_ENV=production in your deployment environment.
     app_env: str = "development"
 
+    # ── Code Execution Sandbox Isolation ──────────────────────────────────────
+    # Allowed: "auto" | "container" | "subprocess"
+    code_execution_isolation_mode: str = "auto"
+    code_execution_container_image: str = "python:3.11-slim"
+    code_execution_require_container: bool = False
+
     # ── Security & Revocation Policy ──────────────────────────────────────────
     # When True, Redis errors during token blacklist/version checks fail closed.
     blacklist_strict_mode: bool = False
