@@ -54,9 +54,8 @@ import dataclasses
 from datetime import datetime, timezone
 import logging
 import os
-import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 import uuid
 
 import numpy as np
@@ -119,7 +118,7 @@ def update_job_state(
     """
     try:
         # LAZY IMPORT: Deferred inside function body to eliminate top-level circular import with job_service.py
-        from app.services.job_service import _JOBS_STORE  # noqa: PLC0415
+        from app.services.job_service import _JOBS_STORE
 
         if job_id not in _JOBS_STORE:
             return
@@ -205,8 +204,6 @@ def execute_ml_training_pipeline_sync(
     enable_tuning: bool = bool(config.get("enable_tuning", True))
     cv_n_splits: int = int(config.get("cross_validation") or config.get("cv_n_splits") or 5)
     cv_strategy: Optional[str] = config.get("cv_strategy")
-    tuning_strategy: Optional[str] = config.get("tuning_strategy")
-    tuning_n_iter: int = int(config.get("tuning_n_iter", 20))
 
     test_ratio: float = round(max(0.05, min(0.5, 1.0 - split_ratio)), 4)
 
@@ -241,7 +238,6 @@ def execute_ml_training_pipeline_sync(
         )
         if not ctx.feature_columns or len(ctx.feature_columns) == 0:
             raise DatasetValidationError(f"Cannot train model: zero feature columns selected for dataset '{dataset_id}'.")
-        dataset_version = build_dataset_version(ctx)
 
         # ── Stage 2: Problem Detection ────────────────────────────────────────
         update_job_state(
@@ -292,13 +288,13 @@ def execute_ml_training_pipeline_sync(
         )
 
         # Clean target column and discard invalid target values before train/test split
-        target_series = ctx.dataframe[ctx.target_column].replace(
+        target_series = pd.Series(ctx.dataframe[ctx.target_column]).replace(
             ["", " ", "NA", "N/A", "null", "None", "NaN", "?"], np.nan
         )
-        valid_mask = target_series.notna()
-        if not valid_mask.all() and valid_mask.sum() >= 2:
-            logger.info("Dropping %d rows with missing target values", int((~valid_mask).sum()))
-            filtered_df = ctx.dataframe[valid_mask].copy()
+        valid_mask = pd.Series(target_series.notna(), index=ctx.dataframe.index)
+        if not bool(valid_mask.all()) and int(valid_mask.to_numpy().sum()) >= 2:
+            logger.info("Dropping %d rows with missing target values", int((~valid_mask).to_numpy().sum()))
+            filtered_df = cast(pd.DataFrame, ctx.dataframe.loc[valid_mask]).copy()
             ctx = dataclasses.replace(
                 ctx,
                 dataframe=filtered_df,
@@ -306,9 +302,10 @@ def execute_ml_training_pipeline_sync(
             )
 
         X: Any = ctx.dataframe[ctx.feature_columns]
+        y: Any
         class_labels: Optional[List[str]] = None
         if is_classification:
-            y: Any = ctx.dataframe[ctx.target_column].astype(str)
+            y = ctx.dataframe[ctx.target_column].astype(str)
             # XGBoost's sklearn API requires consecutive integer class labels;
             # the rest of the registry correctly accepts the platform's native
             # string labels. Keep the source labels in job metadata so clients
@@ -320,16 +317,33 @@ def execute_ml_training_pipeline_sync(
                 class_labels = [str(c) for c in np.asarray(label_encoder.classes_)]
                 y = label_encoder.transform(y)
         else:
-            y = (
-                ctx.dataframe[ctx.target_column]
-                .apply(lambda v: pd.to_numeric(v, errors="coerce"))
-                .fillna(0.0)
-            )
+            raw_target = pd.Series(ctx.dataframe[ctx.target_column])
+            y_num = pd.Series(pd.to_numeric(raw_target, errors="coerce"), index=raw_target.index)
+            valid_num_mask = pd.Series(y_num.notna(), index=raw_target.index)
+            if int(valid_num_mask.to_numpy().sum()) == 0:
+                raise DatasetValidationError(
+                    f"Regression requires a numeric target column; '{ctx.target_column}' contains non-numeric values."
+                )
+            if not bool(valid_num_mask.all()):
+                if int(valid_num_mask.to_numpy().sum()) < 2:
+                    raise DatasetValidationError(
+                        f"Regression requires at least 2 valid numeric target rows in '{ctx.target_column}'."
+                    )
+                filtered_df = cast(pd.DataFrame, ctx.dataframe.loc[valid_num_mask]).copy()
+                ctx = dataclasses.replace(
+                    ctx,
+                    dataframe=filtered_df,
+                    row_count=len(filtered_df),
+                )
+                X = ctx.dataframe[ctx.feature_columns]
+                y = y_num.loc[valid_num_mask]
+            else:
+                y = y_num
 
         n_samples = len(X)
         effective_test_size: float | int = test_ratio
         if n_samples >= 4:
-            expected_test_count = int(round(test_ratio * n_samples))
+            expected_test_count = round(test_ratio * n_samples)
             if expected_test_count < 2:
                 effective_test_size = 2 / n_samples
             elif expected_test_count >= n_samples:
@@ -423,7 +437,7 @@ def execute_ml_training_pipeline_sync(
                 JobStatusEnum.TRAINING.value,
                 76.0,
                 "Using Tuned Model",
-                f"Best model from hyperparameter search applied (already fitted)",
+                "Best model from hyperparameter search applied (already fitted)",
                 estimated_seconds=0.5,
             )
 
@@ -525,7 +539,7 @@ def execute_ml_training_pipeline_sync(
         ml_task_type: str | None = None
         validation_context_summary: dict | None = None
         try:
-            from app.ingestion.validation_context import get_validation_context  # noqa: PLC0415
+            from app.ingestion.validation_context import get_validation_context
             vctx = get_validation_context(dataset_id)
             if vctx is not None:
                 validation_score = vctx.validation_score
@@ -584,6 +598,7 @@ def execute_ml_training_pipeline_sync(
                 "target_column":    ctx.target_column,
                 "metrics":          metrics,
                 "best_params":      best_params,
+                "class_labels":     class_labels,
                 "training_timestamp": training_report["training_timestamp"],
                 "pipeline_hash":    training_report["pipeline_hash"],
                 # V5A additions
@@ -603,7 +618,7 @@ def execute_ml_training_pipeline_sync(
 
         # ── V5B: Governance Initialisation (non-blocking) ─────────────────────
         try:
-            from app.ml.model_governance import initialise_governance  # noqa: PLC0415
+            from app.ml.model_governance import initialise_governance
             initialise_governance(model_id=model_id, lineage=lineage)
         except Exception as _gov_exc:
             logger.warning(

@@ -57,10 +57,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
+from app.core.atomic_io import atomic_write_json
+
 logger = logging.getLogger("apex_ml.version_manager")
+_VERSION_LOCK = threading.RLock()
 
 # ---------------------------------------------------------------------------
 # Storage
@@ -83,23 +87,22 @@ def _ensure_dirs() -> None:
 
 
 def _load_families() -> Dict[str, Dict[str, Any]]:
-    if not os.path.exists(_FAMILIES_PATH):
-        return {}
-    try:
-        with open(_FAMILIES_PATH, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception as exc:
-        logger.error("Failed to load version_families.json: %s", exc)
-        return {}
+    with _VERSION_LOCK:
+        if not os.path.exists(_FAMILIES_PATH):
+            return {}
+        try:
+            with open(_FAMILIES_PATH, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception as exc:
+            logger.error("Failed to load version_families.json: %s", exc)
+            return {}
 
 
 def _save_families(families: Dict[str, Dict[str, Any]]) -> None:
-    _ensure_dirs()
-    tmp = _FAMILIES_PATH + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(families, fh, indent=2, default=str)
-        os.replace(tmp, _FAMILIES_PATH)
+        with _VERSION_LOCK:
+            _ensure_dirs()
+            atomic_write_json(_FAMILIES_PATH, families)
     except Exception as exc:
         logger.error("Failed to save version_families.json: %s", exc)
         raise
@@ -137,74 +140,75 @@ def next_version(
     Returns:
         New version string, e.g. ``"v1.0.3"``.
     """
-    _ensure_dirs()
-    families = _load_families()
-    key = _family_key(algorithm, dataset_id)
-    now = datetime.now(timezone.utc).isoformat()
+    with _VERSION_LOCK:
+        _ensure_dirs()
+        families = _load_families()
+        key = _family_key(algorithm, dataset_id)
+        now = datetime.now(timezone.utc).isoformat()
 
-    if key not in families:
-        # First version in this family
-        families[key] = {
-            "family_key":           key,
-            "algorithm":            algorithm,
-            "dataset_id":           dataset_id,
-            "major":                1,
-            "minor":                0,
-            "patch":                0,
-            "current_model_id":     model_id,
-            "current_version":      "v1.0.0",
-            "version_history":      [
-                {"version": "v1.0.0", "model_id": model_id, "registered_at": now}
-            ],
-            # V5B champion/challenger tracking
-            "champion_model_id":    None,
-            "challenger_model_ids": [],
-            "rollback_history":     [],
-            "created_at":  now,
-            "updated_at":  now,
-        }
-        version_str = "v1.0.0"
-        logger.info(
-            "New model family '%s' — initial version %s (model_id=%s).",
-            key, version_str, model_id,
-        )
-    else:
-        fam = families[key]
-        major: int = fam["major"]
-        minor: int = fam["minor"]
-        patch: int = fam["patch"]
+        if key not in families:
+            # First version in this family
+            families[key] = {
+                "family_key":           key,
+                "algorithm":            algorithm,
+                "dataset_id":           dataset_id,
+                "major":                1,
+                "minor":                0,
+                "patch":                0,
+                "current_model_id":     model_id,
+                "current_version":      "v1.0.0",
+                "version_history":      [
+                    {"version": "v1.0.0", "model_id": model_id, "registered_at": now}
+                ],
+                # V5B champion/challenger tracking
+                "champion_model_id":    None,
+                "challenger_model_ids": [],
+                "rollback_history":     [],
+                "created_at":  now,
+                "updated_at":  now,
+            }
+            version_str = "v1.0.0"
+            logger.info(
+                "New model family '%s' — initial version %s (model_id=%s).",
+                key, version_str, model_id,
+            )
+        else:
+            fam = families[key]
+            major: int = fam["major"]
+            minor: int = fam["minor"]
+            patch: int = fam["patch"]
 
-        # V5B backward-compat: inject champion fields if missing
-        fam.setdefault("champion_model_id",    None)
-        fam.setdefault("challenger_model_ids", [])
-        fam.setdefault("rollback_history",     [])
+            # V5B backward-compat: inject champion fields if missing
+            fam.setdefault("champion_model_id",    None)
+            fam.setdefault("challenger_model_ids", [])
+            fam.setdefault("rollback_history",     [])
 
-        if bump == "major":
-            major += 1
-            minor = 0
-            patch = 0
-        elif bump == "minor":
-            minor += 1
-            patch = 0
-        else:  # patch
-            patch += 1
+            if bump == "major":
+                major += 1
+                minor = 0
+                patch = 0
+            elif bump == "minor":
+                minor += 1
+                patch = 0
+            else:  # patch
+                patch += 1
 
-        version_str = f"v{major}.{minor}.{patch}"
-        fam["major"] = major
-        fam["minor"] = minor
-        fam["patch"] = patch
-        fam["current_version"] = version_str
-        fam["current_model_id"] = model_id
-        fam["updated_at"] = now
-        fam["version_history"].append(
-            {"version": version_str, "model_id": model_id, "registered_at": now}
-        )
-        logger.info(
-            "Family '%s' bumped (%s) → %s (model_id=%s).",
-            key, bump, version_str, model_id,
-        )
+            version_str = f"v{major}.{minor}.{patch}"
+            fam["major"] = major
+            fam["minor"] = minor
+            fam["patch"] = patch
+            fam["current_version"] = version_str
+            fam["current_model_id"] = model_id
+            fam["updated_at"] = now
+            fam["version_history"].append(
+                {"version": version_str, "model_id": model_id, "registered_at": now}
+            )
+            logger.info(
+                "Family '%s' bumped (%s) → %s (model_id=%s).",
+                key, bump, version_str, model_id,
+            )
 
-    _save_families(families)
+        _save_families(families)
     return version_str
 
 
@@ -277,49 +281,52 @@ def set_champion(
         performed_by: Actor performing the operation.
         reason:       Optional reason string (informational).
     """
-    families = _load_families()
-    key = _family_key(algorithm, dataset_id)
-    now = datetime.now(timezone.utc).isoformat()
+    with _VERSION_LOCK:
+        families = _load_families()
+        key = _family_key(algorithm, dataset_id)
+        now = datetime.now(timezone.utc).isoformat()
 
-    if key not in families:
-        # Family may not exist yet if called before next_version() — create stub
-        families[key] = {
-            "family_key":           key,
-            "algorithm":            algorithm,
-            "dataset_id":           dataset_id,
-            "major":                1,
-            "minor":                0,
-            "patch":                0,
-            "current_model_id":     model_id,
-            "current_version":      "v1.0.0",
-            "version_history":      [],
-            "champion_model_id":    None,
-            "challenger_model_ids": [],
-            "rollback_history":     [],
-            "created_at":           now,
-            "updated_at":           now,
-        }
+        if key not in families:
+            # Family may not exist yet if called before next_version() — create record
+            families[key] = {
+                "family_key":           key,
+                "algorithm":            algorithm,
+                "dataset_id":           dataset_id,
+                "major":                1,
+                "minor":                0,
+                "patch":                0,
+                "current_model_id":     model_id,
+                "current_version":      "v1.0.0",
+                "version_history":      [
+                    {"version": "v1.0.0", "model_id": model_id, "registered_at": now}
+                ],
+                "champion_model_id":    None,
+                "challenger_model_ids": [],
+                "rollback_history":     [],
+                "created_at":           now,
+                "updated_at":           now,
+            }
 
-    fam = families[key]
-    fam.setdefault("champion_model_id",    None)
-    fam.setdefault("challenger_model_ids", [])
-    fam.setdefault("rollback_history",     [])
+        fam = families[key]
+        fam.setdefault("champion_model_id",    None)
+        fam.setdefault("challenger_model_ids", [])
+        fam.setdefault("rollback_history",     [])
 
-    previous_champion = fam["champion_model_id"]
+        previous_champion = fam["champion_model_id"]
 
-    # Move previous champion to challengers (if different and not already there)
-    if previous_champion and previous_champion != model_id:
-        if previous_champion not in fam["challenger_model_ids"]:
-            fam["challenger_model_ids"].append(previous_champion)
+        # Move previous champion to challengers (if different and not already there)
+        if previous_champion and previous_champion != model_id:
+            if previous_champion not in fam["challenger_model_ids"]:
+                fam["challenger_model_ids"].append(previous_champion)
 
-    # Remove new champion from challengers
-    fam["challenger_model_ids"] = [
-        cid for cid in fam["challenger_model_ids"] if cid != model_id
-    ]
+        # Remove new champion from challengers
+        fam["challenger_model_ids"] = [
+            cid for cid in fam["challenger_model_ids"] if cid != model_id
+        ]
 
-    fam["champion_model_id"] = model_id
-    fam["updated_at"] = now
-    _save_families(families)
+        fam["champion_model_id"] = model_id
+        fam["updated_at"] = now
+        _save_families(families)
 
     logger.info(
         "Champion set — family='%s' model_id=%s (previous=%s) by=%s",
@@ -407,28 +414,29 @@ def record_rollback_event(
         reason:        Optional human-readable reason.
     """
     import uuid as _uuid  # local import to avoid top-level uuid dependency
-    families = _load_families()
-    key = _family_key(algorithm, dataset_id)
-    if key not in families:
-        logger.warning(
-            "record_rollback_event: family '%s' not found — skipping.", key
-        )
-        return
+    with _VERSION_LOCK:
+        families = _load_families()
+        key = _family_key(algorithm, dataset_id)
+        if key not in families:
+            logger.warning(
+                "record_rollback_event: family '%s' not found — skipping.", key
+            )
+            return
 
-    fam = families[key]
-    fam.setdefault("rollback_history", [])
+        fam = families[key]
+        fam.setdefault("rollback_history", [])
 
-    event = {
-        "event_id":      str(_uuid.uuid4()),
-        "timestamp":     datetime.now(timezone.utc).isoformat(),
-        "from_model_id": from_model_id,
-        "to_model_id":   to_model_id,
-        "performed_by":  performed_by,
-        "reason":        reason,
-    }
-    fam["rollback_history"].append(event)
-    fam["updated_at"] = datetime.now(timezone.utc).isoformat()
-    _save_families(families)
+        event = {
+            "event_id":      str(_uuid.uuid4()),
+            "timestamp":     datetime.now(timezone.utc).isoformat(),
+            "from_model_id": from_model_id,
+            "to_model_id":   to_model_id,
+            "performed_by":  performed_by,
+            "reason":        reason,
+        }
+        fam["rollback_history"].append(event)
+        fam["updated_at"] = datetime.now(timezone.utc).isoformat()
+        _save_families(families)
 
     logger.info(
         "Rollback event recorded — family='%s' from=%s to=%s by=%s",

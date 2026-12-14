@@ -1,7 +1,7 @@
 import React from 'react';
 import { Sparkles } from 'lucide-react';
 
-interface FeatureImportanceItem {
+export interface FeatureImportanceItem {
   feature: string;
   importance: number;
   rank?: number;
@@ -35,7 +35,6 @@ export const FeatureImportanceCard: React.FC<FeatureImportanceCardProps> = ({
   featureImportance,
   featureColumns,
 }) => {
-  // Normalize feature importance items
   const items: FeatureImportanceItem[] = React.useMemo(() => {
     if (featureImportance && featureImportance.length > 0) {
       const sorted = [...featureImportance].sort((a, b) => Math.abs(b.importance) - Math.abs(a.importance));
@@ -47,19 +46,17 @@ export const FeatureImportanceCard: React.FC<FeatureImportanceCardProps> = ({
       }));
     }
 
-    // Fallback if model hasn't exported explicit weights: synthesize equal distribution for preview
-    if (featureColumns.length > 0) {
-      return featureColumns.map((col, idx) => ({
-        feature: col,
-        importance: 1 / featureColumns.length,
-        rank: idx + 1,
-      }));
-    }
-
     return [];
-  }, [featureImportance, featureColumns]);
+  }, [featureImportance]);
 
-  if (items.length === 0) return null;
+  if (items.length === 0) {
+    if (featureColumns.length === 0) return null;
+    return (
+      <div style={{ padding: '12px 0', fontSize: 12, color: BB.textSec, fontFamily: BB.ui }}>
+        Feature importance weights were not returned by this model run.
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, background: 'transparent' }}>

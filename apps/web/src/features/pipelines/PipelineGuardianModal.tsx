@@ -17,6 +17,7 @@ import {
   type PipelineGuardianAnalysis,
 } from '../../utils/pipelineGuardian';
 import type { ActiveTrainingConfiguration } from '../../providers/ProjectContext';
+import { isTestEnvironment } from '../../utils/envUtils';
 
 interface PipelineGuardianModalProps {
   isOpen: boolean;
@@ -28,11 +29,7 @@ interface PipelineGuardianModalProps {
   onRunExperiment?: () => void;
 }
 
-const isTestEnv =
-  typeof window !== 'undefined' &&
-  (Boolean((window as any).VITEST) ||
-    Boolean((window as any).__vitest_worker__) ||
-    process.env.NODE_ENV === 'test');
+const isTestEnv = isTestEnvironment();
 
 export const PipelineGuardianModal: React.FC<PipelineGuardianModalProps> = ({
   isOpen,

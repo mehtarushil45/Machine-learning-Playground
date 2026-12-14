@@ -10,6 +10,25 @@ import { BaselineDisplay } from '../features/learning/components/BaselineDisplay
 import { LearningModeToggle } from '../features/learning/components/LearningModeToggle'
 import { PanelLearningCollapsible } from '../features/learning/components/PanelLearningCollapsible'
 import { LearningProvider } from '../features/learning/context/LearningContext'
+import type { JobEntity } from '../types/job'
+
+function makeMockJob(overrides: Partial<JobEntity> = {}): JobEntity {
+  return {
+    job_id: 'j-1',
+    dataset_id: 'ds-1',
+    status: 'COMPLETED',
+    created_at: '',
+    updated_at: '',
+    job_type: 'training',
+    algorithm: 'random_forest_classifier',
+    target_column: 't',
+    feature_columns: ['f1'],
+    progress: 100,
+    current_stage: 'Completed',
+    retry_count: 0,
+    ...overrides,
+  }
+}
 
 beforeEach(() => {
   localStorage.clear()
@@ -204,11 +223,10 @@ describe('Part B: Heads-Up Rules Registry (Positive & Negative Fixtures)', () =>
         dataset: null,
         selectedFeatures: ['f1'],
         selectedTarget: 't',
-        activeJob: {
+        activeJob: makeMockJob({
           job_id: 'j-1',
-          status: 'COMPLETED',
           metrics: { accuracy: 0.996 },
-        } as any,
+        }),
       }
       const res = rule.trigger(state)
       expect(res).not.toBeNull()
@@ -222,11 +240,10 @@ describe('Part B: Heads-Up Rules Registry (Positive & Negative Fixtures)', () =>
         dataset: null,
         selectedFeatures: ['f1'],
         selectedTarget: 't',
-        activeJob: {
+        activeJob: makeMockJob({
           job_id: 'j-2',
-          status: 'COMPLETED',
           metrics: { accuracy: 0.84 },
-        } as any,
+        }),
       }
       expect(rule.trigger(state)).toBeNull()
     })
@@ -243,11 +260,10 @@ describe('Part B: Heads-Up Rules Registry (Positive & Negative Fixtures)', () =>
         selectedTarget: 'default',
         taskType: 'classification',
         classDistribution: { non_default: 1900, default: 100 }, // 95/5
-        activeJob: {
+        activeJob: makeMockJob({
           job_id: 'j-3',
-          status: 'COMPLETED',
           metrics: { accuracy: 0.952 }, // Barely beats 95.0%
-        } as any,
+        }),
       }
       const res = rule.trigger(state)
       expect(res).not.toBeNull()
@@ -263,11 +279,10 @@ describe('Part B: Heads-Up Rules Registry (Positive & Negative Fixtures)', () =>
         selectedTarget: 'target',
         taskType: 'classification',
         classDistribution: { class_0: 500, class_1: 500 }, // 50/50
-        activeJob: {
+        activeJob: makeMockJob({
           job_id: 'j-4',
-          status: 'COMPLETED',
           metrics: { accuracy: 0.88 }, // Far above 50%
-        } as any,
+        }),
       }
       expect(rule.trigger(state)).toBeNull()
     })
@@ -283,11 +298,10 @@ describe('Part B: Heads-Up Rules Registry (Positive & Negative Fixtures)', () =>
         selectedFeatures: ['f1'],
         selectedTarget: 't',
         testSampleCount: 30,
-        activeJob: {
+        activeJob: makeMockJob({
           job_id: 'j-5',
-          status: 'COMPLETED',
           metrics: { accuracy: 0.80 },
-        } as any,
+        }),
       }
       const res = rule.trigger(state)
       expect(res).not.toBeNull()
@@ -304,11 +318,10 @@ describe('Part B: Heads-Up Rules Registry (Positive & Negative Fixtures)', () =>
         selectedFeatures: ['f1'],
         selectedTarget: 't',
         testSampleCount: 500,
-        activeJob: {
+        activeJob: makeMockJob({
           job_id: 'j-6',
-          status: 'COMPLETED',
           metrics: { accuracy: 0.85 },
-        } as any,
+        }),
       }
       expect(rule.trigger(state)).toBeNull()
     })
@@ -323,11 +336,10 @@ describe('Part B: Heads-Up Rules Registry (Positive & Negative Fixtures)', () =>
         dataset: null,
         selectedFeatures: ['f1'],
         selectedTarget: 't',
-        activeJob: {
+        activeJob: makeMockJob({
           job_id: 'j-7',
-          status: 'COMPLETED',
           metrics: { train_accuracy: 0.95, test_accuracy: 0.72 }, // gap = 23%
-        } as any,
+        }),
       }
       const res = rule.trigger(state)
       expect(res).not.toBeNull()
@@ -340,11 +352,10 @@ describe('Part B: Heads-Up Rules Registry (Positive & Negative Fixtures)', () =>
         dataset: null,
         selectedFeatures: ['f1'],
         selectedTarget: 't',
-        activeJob: {
+        activeJob: makeMockJob({
           job_id: 'j-8',
-          status: 'COMPLETED',
           metrics: { train_accuracy: 0.85, test_accuracy: 0.82 },
-        } as any,
+        }),
       }
       expect(rule.trigger(state)).toBeNull()
     })
@@ -398,10 +409,10 @@ pipeline.fit(X_train, y_train);
         selectedFeatures: [],
         selectedTarget: null,
         jobHistory: [
-          { job_id: 'j-1', status: 'COMPLETED' },
-          { job_id: 'j-2', status: 'COMPLETED' },
-          { job_id: 'j-3', status: 'COMPLETED' },
-        ] as any[],
+          makeMockJob({ job_id: 'j-1' }),
+          makeMockJob({ job_id: 'j-2' }),
+          makeMockJob({ job_id: 'j-3' }),
+        ],
       }
       const res = rule.trigger(state)
       expect(res).not.toBeNull()
@@ -414,7 +425,7 @@ pipeline.fit(X_train, y_train);
         dataset: null,
         selectedFeatures: [],
         selectedTarget: null,
-        jobHistory: [{ job_id: 'j-1', status: 'COMPLETED' }] as any[],
+        jobHistory: [makeMockJob({ job_id: 'j-1' })],
       }
       expect(rule.trigger(state)).toBeNull()
     })
@@ -461,16 +472,15 @@ train_test_split(X, y);
 pipeline = Pipeline([('scaler', StandardScaler())]);
 pipeline.fit(X_train, y_train);
 `,
-        activeJob: {
+        activeJob: makeMockJob({
           job_id: 'clean-job-1',
-          status: 'COMPLETED',
           metrics: {
             train_accuracy: 0.86,
             test_accuracy: 0.83,
             accuracy: 0.83,
           },
-        } as any,
-        jobHistory: [{ job_id: 'clean-job-1', status: 'COMPLETED' }] as any[],
+        }),
+        jobHistory: [makeMockJob({ job_id: 'clean-job-1' })],
       }
 
       const cards = evaluateHeadsUpRules(cleanState)

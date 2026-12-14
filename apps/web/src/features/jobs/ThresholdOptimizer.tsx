@@ -38,13 +38,12 @@ const T = {
 
 export const ThresholdOptimizer: React.FC<ThresholdOptimizerProps> = ({
   targetColumn = 'Target',
-  baseMetrics = {},
   confusionMatrix,
 }) => {
   const [threshold, setThreshold] = useState<number>(0.5);
   const [matrixMode, setMatrixMode] = useState<'counts' | 'recall' | 'precision'>('counts');
 
-  // Baseline counts: [ [TN, FP], [FN, TP] ]
+  // Baseline counts: [ [TN, FP], [FN, TP] ] — require genuine 2x2 binary matrix
   const baseline = useMemo(() => {
     if (confusionMatrix && confusionMatrix.length === 2 && confusionMatrix[0].length === 2) {
       return {
@@ -54,22 +53,14 @@ export const ThresholdOptimizer: React.FC<ThresholdOptimizerProps> = ({
         tp: Math.max(0, confusionMatrix[1][1]),
       };
     }
-    // Synthesize plausible test sample matrix based on accuracy & split
-    const prec = typeof baseMetrics.precision === 'number' ? baseMetrics.precision : 0.84;
-    const rec = typeof baseMetrics.recall === 'number' ? baseMetrics.recall : 0.82;
-    const actualPositives = 50;
-    const actualNegatives = 50;
-
-    const tp = Math.round(actualPositives * rec);
-    const fn = actualPositives - tp;
-    const fp = Math.round(tp / Math.max(0.01, prec) - tp);
-    const tn = Math.max(0, actualNegatives - fp);
-
-    return { tp, fn, fp, tn };
-  }, [confusionMatrix, baseMetrics]);
+    return null;
+  }, [confusionMatrix]);
 
   // Dynamically recompute counts & metrics based on threshold slider
   const simulated = useMemo(() => {
+    if (!baseline) {
+      return { tp: 0, fn: 0, fp: 0, tn: 0, precision: 0, recall: 0, f1: 0, specificity: 0 };
+    }
     const delta = (threshold - 0.5) * 2; // -1.0 to +1.0
     let { tp, fn, fp, tn } = baseline;
     const totalP = tp + fn;
@@ -126,6 +117,14 @@ export const ThresholdOptimizer: React.FC<ThresholdOptimizerProps> = ({
     }
     return String(val);
   };
+
+  if (!baseline) {
+    return (
+      <div style={{ padding: '16px 0', fontSize: 12, color: T.textSec, fontFamily: T.ui }}>
+        Binary 2x2 confusion matrix not available for interactive threshold simulation.
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', background: 'transparent' }}>

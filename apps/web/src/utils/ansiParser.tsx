@@ -36,8 +36,10 @@ export function parseAnsi(input: string): AnsiSegment[] {
   }
 
   // Strip control cursor / clear-line escape codes
+  // eslint-disable-next-line no-control-regex
   const cleaned = input.replace(/\x1b\[[0-9;]*[A-HJKSTf]/g, '');
 
+  // eslint-disable-next-line no-control-regex
   const regex = /\x1b\[([0-9;]*)m/g;
   const segments: AnsiSegment[] = [];
 

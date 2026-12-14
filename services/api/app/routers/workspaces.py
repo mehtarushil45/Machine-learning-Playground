@@ -21,12 +21,8 @@ from app.rbac.workspace_context import _resolve_workspace_role, get_workspace_co
 from app.schemas.workspace import (
     WorkspaceCreate,
     WorkspaceUpdate,
-    WorkspaceResponse,
     WorkspaceSettingsUpdate,
-    WorkspaceSettingsResponse,
-    WorkspaceDashboardResponse,
     WorkspaceInviteRequest,
-    WorkspaceMemberResponse,
     RoleUpdateRequest,
 )
 

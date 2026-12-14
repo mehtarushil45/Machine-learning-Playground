@@ -170,7 +170,7 @@ async def get_dataset_by_id(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Dataset with ID '{dataset_id}' not found.",
-        )
+        ) from None
 
     if db is not None:
         try:
@@ -361,19 +361,21 @@ async def upload_dataset(
                 detail="Invalid JSON structure: File contains no data rows.",
             )
         try:
-            sample_obj = json.loads(lines[0])
-            if isinstance(sample_obj, dict):
-                columns = list(sample_obj.keys())
-                row_count = len(lines)
-            elif isinstance(sample_obj, list):
+            stripped_full = decoded_text.lstrip()
+            if stripped_full.startswith("["):
                 full_arr = json.loads(decoded_text)
-                if full_arr and isinstance(full_arr[0], dict):
+                if isinstance(full_arr, list) and len(full_arr) > 0 and isinstance(full_arr[0], dict):
                     columns = list(full_arr[0].keys())
                     row_count = len(full_arr)
                 else:
-                    raise ValueError("JSON array elements must be objects")
+                    raise ValueError("JSON array elements must be non-empty objects")
             else:
-                raise ValueError("JSON records must be objects")
+                sample_obj = json.loads(lines[0])
+                if isinstance(sample_obj, dict):
+                    columns = list(sample_obj.keys())
+                    row_count = len(lines)
+                else:
+                    raise ValueError("JSON records must be objects")
         except Exception as j_exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -407,7 +409,12 @@ async def upload_dataset(
                     detail="Invalid CSV structure: File is missing a valid header row.",
                 )
 
-            columns = [col.strip() for col in header if col.strip()]
+            if any(not col.strip() for col in header):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Invalid CSV structure: Header row contains blank or unnamed column(s).",
+                )
+            columns = [col.strip() for col in header]
 
             # Streaming count of data rows to avoid materialising millions of Python objects in RAM
             row_count = sum(1 for row in reader if row and any(row))
@@ -643,7 +650,7 @@ async def delete_dataset(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Dataset with ID '{dataset_id}' not found.",
-        )
+        ) from None
 
     stmt = select(Dataset).where(
         Dataset.id == ds_uuid,
@@ -673,7 +680,17 @@ async def delete_dataset(
             ),
         )
 
-    # Clean up storage file if it exists
+    # Clean up storage file (local or MinIO/S3 backend) if it exists
+    try:
+        backend = get_configured_backend()
+        backend.delete(
+            dataset_id=str(ds.id),
+            filename=ds.name,
+            organisation_id=str(current_user.organisation_id),
+        )
+    except Exception as backend_err:
+        logger.warning("Could not remove dataset '%s' from storage backend: %s", ds.id, backend_err)
+
     if ds.file_path and os.path.exists(ds.file_path):
         try:
             os.remove(ds.file_path)
@@ -941,16 +958,19 @@ async def get_dataset_preview(
     safe_limit = max(1, min(1000, limit))
 
     # Fast path: DuckDB streaming
+    con = None
     try:
         import duckdb
         con = duckdb.connect(database=":memory:")
         safe_path = matched_file_path.replace("'", "''")
-        if matched_file_path.lower().endswith((".parquet", ".pq")):
+        path_lower = matched_file_path.lower()
+        if path_lower.endswith((".parquet", ".pq")):
             query = f"SELECT * FROM read_parquet('{safe_path}') LIMIT {safe_limit}"
+        elif path_lower.endswith((".json", ".jsonl", ".ndjson")):
+            query = f"SELECT * FROM read_json_auto('{safe_path}') LIMIT {safe_limit}"
         else:
             query = f"SELECT * FROM read_csv_auto('{safe_path}', header=True) LIMIT {safe_limit}"
         preview_df = con.execute(query).fetchdf()
-        con.close()
 
         columns = [c if isinstance(c, str) else str(c) for c in preview_df.columns]
         rows = _sanitize_records_for_json(preview_df.to_dict(orient="records"))
@@ -964,16 +984,33 @@ async def get_dataset_preview(
         )
     except Exception as duck_err:
         logger.warning("DuckDB preview failed for %s, falling back to pandas: %s", matched_file_path, duck_err)
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
 
-    # Fallback path: Pandas nrows
+    # Fallback path: Pandas nrows / head
     try:
         import pandas as pd
-        if matched_file_path.lower().endswith((".parquet", ".pq")):
-            preview_df = pd.read_parquet(matched_file_path).head(safe_limit)
+        path_lower = matched_file_path.lower()
+        if path_lower.endswith((".parquet", ".pq")):
+            raw_preview = pd.read_parquet(matched_file_path).head(safe_limit)
+        elif path_lower.endswith((".json", ".jsonl", ".ndjson")):
+            try:
+                raw_preview = pd.read_json(matched_file_path, lines=True, nrows=safe_limit)
+            except ValueError:
+                raw_preview = pd.read_json(matched_file_path)
+            if isinstance(raw_preview, pd.Series):
+                raw_preview = raw_preview.to_frame()
+            elif not isinstance(raw_preview, pd.DataFrame):
+                raise ValueError("Unsupported JSON structure for tabular preview.")
+            raw_preview = raw_preview.head(safe_limit)
         else:
-            preview_df = pd.read_csv(matched_file_path, nrows=safe_limit)
-        columns = [c if isinstance(c, str) else str(c) for c in preview_df.columns]
-        rows = _sanitize_records_for_json(preview_df.to_dict(orient="records"))
+            raw_preview = pd.read_csv(matched_file_path, nrows=safe_limit)
+        columns = [c if isinstance(c, str) else str(c) for c in raw_preview.columns]
+        rows = _sanitize_records_for_json(raw_preview.to_dict(orient="records"))
         return DatasetPreviewResponse(
             dataset_id=dataset_id,
             filename=os.path.basename(matched_file_path),
@@ -1155,6 +1192,7 @@ async def cancel_dataset_recommendation_job(
 )
 async def upload_dataset_v2(
     current_user: CurrentUser,
+    db: Annotated[AsyncSession, Depends(get_db)],
     file: UploadFile = File(
         ...,
         description="CSV file to ingest (max 200 MB, UTF-8 or ISO-8859-1 encoded).",
@@ -1181,4 +1219,5 @@ async def upload_dataset_v2(
         file,
         user_id=str(current_user.id),
         organisation_id=str(current_user.organisation_id),
+        db=db,
     )

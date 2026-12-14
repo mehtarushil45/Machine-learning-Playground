@@ -6,7 +6,6 @@ Never overwrites V1–V7A storage.
 
 from __future__ import annotations
 
-import json
 import os
 import uuid
 from datetime import datetime, timezone

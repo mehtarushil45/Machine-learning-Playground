@@ -139,8 +139,8 @@ export const ParticipantInspectionModal: React.FC<ParticipantInspectionModalProp
           : null
       );
       onGradeSaved?.();
-    } catch (err: any) {
-      const msg = err.message || 'Failed to save grade.';
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to save grade.';
       setSaveStatus({ type: 'error', message: msg });
       onShowToast?.('Grade Error', msg, 'error');
     } finally {
@@ -225,9 +225,10 @@ export const ParticipantInspectionModal: React.FC<ParticipantInspectionModalProp
               <div className="p-3 rounded-xl bg-[#0F0B1E] border border-[rgba(107,92,166,0.2)]">
                 <span className="text-[#9E93B8] block text-[11px]">Accuracy / F1</span>
                 <span className="font-bold text-[#F5F1EC] font-mono">
-                  {(data.metrics_summary?.accuracy ?? data.metrics_and_summary?.accuracy)
-                    ? (((data.metrics_summary?.accuracy ?? data.metrics_and_summary?.accuracy)) * 100).toFixed(1) + '%'
-                    : 'N/A'}
+                  {(() => {
+                    const acc = data.metrics_summary?.accuracy ?? data.metrics_and_summary?.accuracy;
+                    return typeof acc === 'number' ? `${(acc * 100).toFixed(1)}%` : 'N/A';
+                  })()}
                 </span>
               </div>
               <div className="p-3 rounded-xl bg-[#0F0B1E] border border-[rgba(107,92,166,0.2)]">

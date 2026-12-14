@@ -1,11 +1,16 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ClassroomHub } from '../features/classrooms/ClassroomHub';
-import { ClassroomService } from '../services/api';
+import {
+  ClassroomService,
+  type LabExamInfo,
+  type LabExamSession,
+  type DeploymentPredictResponse,
+} from '../services/api';
 
 // Mock ClassroomService
 vi.mock('../services/api', async () => {
-  const actual = await vi.importActual<any>('../services/api');
+  const actual = await vi.importActual<typeof import('../services/api')>('../services/api');
   return {
     ...actual,
     ClassroomService: {
@@ -80,11 +85,14 @@ const mockExams = [
 describe('University Lab Exam ClassroomHub', { timeout: 20000 }, () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    (ClassroomService.listExams as any).mockResolvedValue(mockExams);
-    (ClassroomService.getSession as any).mockResolvedValue({
+    vi.mocked(ClassroomService.listExams).mockResolvedValue(mockExams as LabExamInfo[]);
+    vi.mocked(ClassroomService.getSession).mockResolvedValue({
+      exam_id: 'lab-exam-01',
+      student_id: 'student-1',
+      version_count: 1,
       code_draft: '# Python starter code for Lab 1\nimport pandas as pd',
       status: 'IN_PROGRESS',
-    });
+    } satisfies LabExamSession);
   });
 
   const waitForExamLoaded = async () => {
@@ -119,7 +127,7 @@ describe('University Lab Exam ClassroomHub', { timeout: 20000 }, () => {
   });
 
   it('handles in-place singleton deployment update with zero duplicates', async () => {
-    (ClassroomService.deployModel as any).mockResolvedValue({
+    vi.mocked(ClassroomService.deployModel).mockResolvedValue({
       deployment_id: 'dep-singleton-123',
       model_id: 'model-exec-001',
       model_version: 'v1.0.0',
@@ -147,7 +155,7 @@ describe('University Lab Exam ClassroomHub', { timeout: 20000 }, () => {
     });
 
     // Redeploy in-place
-    (ClassroomService.deployModel as any).mockResolvedValue({
+    vi.mocked(ClassroomService.deployModel).mockResolvedValue({
       deployment_id: 'dep-singleton-123', // SAME ID!
       model_id: 'model-exec-002',
       model_version: 'v2.0.0',
@@ -171,7 +179,7 @@ describe('University Lab Exam ClassroomHub', { timeout: 20000 }, () => {
   });
 
   it('runs automated rubric benchmark tests and displays criteria results', async () => {
-    (ClassroomService.deployModel as any).mockResolvedValue({
+    vi.mocked(ClassroomService.deployModel).mockResolvedValue({
       deployment_id: 'dep-singleton-123',
       model_id: 'model-exec-001',
       model_version: 'v1.0.0',
@@ -185,7 +193,7 @@ describe('University Lab Exam ClassroomHub', { timeout: 20000 }, () => {
       logs: [],
     });
 
-    (ClassroomService.evaluateModel as any).mockResolvedValue({
+    vi.mocked(ClassroomService.evaluateModel).mockResolvedValue({
       score: 95.0,
       max_score: 100.0,
       percentage: 95.0,
@@ -232,7 +240,7 @@ describe('University Lab Exam ClassroomHub', { timeout: 20000 }, () => {
   });
 
   it('opens confirmation modal and finalizes submission', async () => {
-    (ClassroomService.submitExam as any).mockResolvedValue({
+    vi.mocked(ClassroomService.submitExam).mockResolvedValue({
       submission_id: 'sub-lab-888',
       status: 'SUBMITTED',
       grade_score: 95.0,
@@ -261,7 +269,7 @@ describe('University Lab Exam ClassroomHub', { timeout: 20000 }, () => {
   });
 
   it('renders Preview Data button and opens the dataset preview modal', async () => {
-    (ClassroomService.getExamDatasetPreview as any).mockResolvedValue({
+    vi.mocked(ClassroomService.getExamDatasetPreview).mockResolvedValue({
       file_name: 'telecom_churn.csv',
       columns: ['tenure', 'monthly_charges', 'churn'],
       rows: [
@@ -290,7 +298,7 @@ describe('University Lab Exam ClassroomHub', { timeout: 20000 }, () => {
   });
 
   it('executes live test prediction and displays model output', async () => {
-    (ClassroomService.deployModel as any).mockResolvedValue({
+    vi.mocked(ClassroomService.deployModel).mockResolvedValue({
       deployment_id: 'dep-singleton-123',
       model_id: 'model-exec-001',
       model_version: 'v1.0.0',
@@ -304,11 +312,12 @@ describe('University Lab Exam ClassroomHub', { timeout: 20000 }, () => {
       logs: [],
     });
 
-    (ClassroomService.predictModel as any).mockResolvedValue({
+    vi.mocked(ClassroomService.predictModel).mockResolvedValue({
+      deployment_id: 'dep-singleton-123',
       prediction: '1',
       latency_ms: 12.4,
       probabilities: { '0': 0.15, '1': 0.85 },
-    });
+    } satisfies DeploymentPredictResponse);
 
     render(<ClassroomHub initialView="student" />);
     await waitForExamLoaded();

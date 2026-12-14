@@ -15,6 +15,7 @@ Architecture Separation of Concerns:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from fastapi import HTTPException, status
-from sqlalchemy import select, delete
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.local_deployment import LocalDeployment, LocalDeploymentStatus
@@ -122,7 +123,7 @@ def _build_input_schema(
                             encoder = trans
 
                         if encoder and hasattr(encoder, "categories_"):
-                            for c, cats_arr in zip(str_cols, encoder.categories_):
+                            for c, cats_arr in zip(str_cols, encoder.categories_, strict=False):
                                 categories_map[c] = [str(x) for x in cats_arr]
 
     # 2. Lineage / registry metadata fallback
@@ -162,7 +163,7 @@ def _build_input_schema(
             dataset_sample is not None
             and isinstance(dataset_sample, pd.DataFrame)
             and col in dataset_sample.columns
-            and set(dataset_sample[col].dropna().unique()).issubset({0, 1, "0", "1", True, False})
+            and set(dataset_sample[col].dropna().unique()).issubset({0, 1, "0", "1"})
         ):
             schema[col] = {
                 "type": "boolean",
@@ -177,7 +178,7 @@ def _build_input_schema(
 
             if dataset_sample is not None and isinstance(dataset_sample, pd.DataFrame) and col in dataset_sample.columns:
                 try:
-                    s_num = pd.to_numeric(dataset_sample[col], errors="coerce").dropna()
+                    s_num = pd.Series(pd.to_numeric(dataset_sample[col], errors="coerce")).dropna()
                     if len(s_num) > 0:
                         col_min = float(s_num.min())
                         col_max = float(s_num.max())
@@ -198,46 +199,72 @@ def _build_input_schema(
 def _enrich_deployment_data(
     dep: LocalDeployment,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Optional[Dict[str, Any]], str, str]:
-    """Enrich deployment with categories, sample data, performance metrics, and clean display names."""
+    """Enrich deployment with schema, sample data, metrics, and display names.
+
+    Prefers values persisted on the deployment record (``dep.input_schema`` and
+    ``dep.configuration``) to avoid N+1 joblib/CSV reads on list endpoints.
+    """
+    config = dep.configuration or {}
+    cached_schema = dep.input_schema or {}
+    cached_samples = config.get("sample_inputs")
+    cached_metrics = config.get("metrics")
+    cached_ds_name = config.get("dataset_name")
+    cached_algo_display = config.get("algorithm_display_name")
+
+    if cached_schema and cached_samples is not None and cached_ds_name and cached_algo_display:
+        return (
+            cached_schema,
+            cached_samples,
+            cached_metrics,
+            str(cached_ds_name),
+            str(cached_algo_display),
+        )
+
     import pandas as pd
     from app.ml.inference_engine import load_model
     from app.ml.model_registry import get_model_by_id
 
     registry_meta = get_model_by_id(dep.model_id) or {}
-    metrics = registry_meta.get("metrics")
+    metrics = cached_metrics if cached_metrics is not None else registry_meta.get("metrics")
     algo_key = dep.algorithm or registry_meta.get("algorithm", "Model")
 
     # Friendly algorithm display name
-    algo_display = algo_key.replace("_", " ").title()
-    try:
-        from app.ml.algorithm_factory import ALGORITHM_REGISTRY
-        if algo_key in ALGORITHM_REGISTRY:
-            algo_display = ALGORITHM_REGISTRY[algo_key].display_name
-    except Exception:
-        pass
+    algo_display = cached_algo_display or algo_key.replace("_", " ").title()
+    if not cached_algo_display:
+        try:
+            from app.ml.algorithm_factory import ALGORITHM_REGISTRY
+            if algo_key in ALGORITHM_REGISTRY:
+                algo_display = ALGORITHM_REGISTRY[algo_key].display_name
+        except Exception:
+            pass
 
     # Dataset friendly name
-    dataset_name = dep.dataset_id or "Training Dataset"
-    try:
-        from services.worker.core.dataset_loader import find_dataset_path
-        path = find_dataset_path(dep.dataset_id)
-        if path:
-            dataset_name = os.path.basename(path)
-    except Exception:
-        pass
+    dataset_name = cached_ds_name or dep.dataset_id or "Training Dataset"
+    csv_path: Optional[str] = None
+    if not cached_ds_name:
+        try:
+            from services.worker.core.dataset_loader import find_dataset_path
+            csv_path = find_dataset_path(dep.dataset_id)
+            if csv_path:
+                dataset_name = os.path.basename(csv_path)
+        except Exception:
+            pass
 
-    # Preprocessor introspection for categories and numeric bounds
+    if cached_schema and cached_samples is not None:
+        return cached_schema, cached_samples, metrics, str(dataset_name), str(algo_display)
+
+    # Preprocessor introspection for categories and numeric bounds (legacy rows only)
     loaded_model = None
     try:
         loaded_model = load_model(model_id=dep.model_id)
     except Exception:
         pass
 
-    # Load dataset sample
     dataset_sample = None
     try:
-        from services.worker.core.dataset_loader import find_dataset_path
-        csv_path = find_dataset_path(dep.dataset_id)
+        if csv_path is None:
+            from services.worker.core.dataset_loader import find_dataset_path
+            csv_path = find_dataset_path(dep.dataset_id)
         if csv_path and os.path.exists(csv_path):
             dataset_sample = pd.read_csv(csv_path, nrows=50)
     except Exception:
@@ -250,7 +277,7 @@ def _enrich_deployment_data(
         dataset_sample=dataset_sample,
     )
 
-    return schema, sample_inputs, metrics, dataset_name, algo_display
+    return cached_schema or schema, cached_samples if cached_samples is not None else sample_inputs, metrics, str(dataset_name), str(algo_display)
 
 
 def _to_response(dep: LocalDeployment) -> LocalDeploymentResponse:
@@ -296,7 +323,7 @@ async def _get_deployment(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Local deployment '{deployment_id}' not found.",
-        )
+        ) from None
 
     result = await db.execute(
         select(LocalDeployment).where(LocalDeployment.id == dep_uuid)
@@ -350,7 +377,7 @@ async def create_local_deployment(
                 async with AsyncSessionLocal() as _db:
                     try:
                         job_uuid = uuid.UUID(payload.job_id)
-                        res = await _db.execute(select(Job).where(Job.id == job_uuid, Job.is_deleted == False))
+                        res = await _db.execute(select(Job).where(Job.id == job_uuid, Job.is_deleted == False))  # noqa: E712
                         db_job = res.scalar_one_or_none()
                         if db_job:
                             job_status = db_job.status
@@ -365,6 +392,7 @@ async def create_local_deployment(
 
         # Check Redis execution records and in-memory execution service for Code Studio runs
         if not job_status:
+            r = None
             try:
                 import redis
                 from app.config import settings
@@ -373,11 +401,11 @@ async def create_local_deployment(
                 prefix = payload.job_id.replace("model-exec-", "").replace("exec-", "")[:8]
                 rec_raw = r.get(f"mlpg:exec:record:{payload.job_id}") or r.get(f"mlpg:exec:record:{prefix}")
                 if not rec_raw:
-                    match_keys = r.keys(f"mlpg:exec:record:*{prefix}*")
-                    if match_keys:
-                        rec_raw = r.get(match_keys[0])
+                    matched_key = next(r.scan_iter(match=f"mlpg:exec:record:*{prefix}*", count=50), None)
+                    if matched_key is not None:
+                        rec_raw = r.get(matched_key)
 
-                if rec_raw:
+                if isinstance(rec_raw, (str, bytes, bytearray)):
                     rec = json.loads(rec_raw)
                     st = rec.get("status")
                     if st in ("completed", "COMPLETED", 0):
@@ -389,6 +417,12 @@ async def create_local_deployment(
                     db_metadata = rec.get("model_metadata") or {}
             except Exception as r_exc:
                 logger.debug("Redis execution record lookup failed for %s: %s", payload.job_id, r_exc)
+            finally:
+                if r is not None:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
 
         # Check in-memory CodeExecutionService store
         if not job_status:
@@ -480,52 +514,60 @@ async def create_local_deployment(
             from app.config import settings
             r_url = getattr(settings, "redis_url", None) or os.getenv("REDIS_URL", "redis://localhost:6379/0")
             r = redis.from_url(r_url, decode_responses=True, socket_timeout=2.0)
+            try:
+                # 1. Direct model key in Redis
+                if job_model_id:
+                    cached_meta = r.get(f"mlpg:registry:model:{job_model_id}")
+                    if not cached_meta and job_model_id.startswith("model-"):
+                        cached_meta = r.get(f"mlpg:registry:model:{job_model_id[6:]}")
 
-            # 1. Direct model key in Redis
-            if job_model_id:
-                cached_meta = r.get(f"mlpg:registry:model:{job_model_id}")
-                if not cached_meta and job_model_id.startswith("model-"):
-                    cached_meta = r.get(f"mlpg:registry:model:{job_model_id[6:]}")
+                    if cached_meta:
+                        meta_dict = json.loads(cached_meta)
+                        from app.ml.model_registry import register_model
+                        register_model(meta_dict)
+                        registry_meta = get_model_by_id(job_model_id) or meta_dict
 
-                if cached_meta:
-                    meta_dict = json.loads(cached_meta)
-                    from app.ml.model_registry import register_model
-                    register_model(meta_dict)
-                    registry_meta = get_model_by_id(job_model_id) or meta_dict
+                # 2. Check execution records in Redis
+                target_str = job_model_id or payload.job_id or ""
+                if not registry_meta and target_str and ("model-exec-" in target_str or "exec-" in target_str or payload.job_id):
+                    prefix = target_str.replace("model-exec-", "").replace("exec-", "")[:8]
+                    rec_raw = r.get(f"mlpg:exec:record:{prefix}")
+                    if not rec_raw and job_model_id:
+                        rec_raw = r.get(f"mlpg:exec:model:{job_model_id}")
+                    if not rec_raw:
+                        first_key = next(
+                            r.scan_iter(match=f"mlpg:exec:record:*{prefix}*", count=100),
+                            None,
+                        )
+                        if first_key:
+                            rec_raw = r.get(first_key)
 
-            # 2. Check execution records in Redis
-            target_str = job_model_id or payload.job_id or ""
-            if not registry_meta and target_str and ("model-exec-" in target_str or "exec-" in target_str or payload.job_id):
-                prefix = target_str.replace("model-exec-", "").replace("exec-", "")[:8]
-                rec_raw = r.get(f"mlpg:exec:record:{prefix}")
-                if not rec_raw and job_model_id:
-                    rec_raw = r.get(f"mlpg:exec:model:{job_model_id}")
-                if not rec_raw:
-                    match_keys = r.keys(f"mlpg:exec:record:*{prefix}*")
-                    if match_keys:
-                        rec_raw = r.get(match_keys[0])
-
-                if rec_raw:
-                    rec_data = json.loads(rec_raw)
-                    target_model_key = job_model_id or f"model-exec-{prefix}"
-                    from app.ml.model_registry import register_model, _model_dir
-                    auto_meta = {
-                        "model_id": target_model_key,
-                        "job_id": f"exec-{prefix}",
-                        "algorithm": "Code Studio Pipeline",
-                        "model_path": os.path.join(_model_dir(target_model_key), "model.joblib"),
-                        "dataset_id": rec_data.get("dataset_id") or "dataset.csv",
-                        "problem_type": "classification",
-                        "feature_columns": [],
-                        "status": "ACTIVE",
-                        "owner": "code-studio",
-                        "description": f"Auto-registered from execution ({rec_data.get('filename', 'train.py')})",
-                    }
-                    if rec_data.get("model_metadata") and isinstance(rec_data["model_metadata"], dict):
-                        auto_meta.update(rec_data["model_metadata"])
-                    register_model(auto_meta)
-                    job_model_id = target_model_key
-                    registry_meta = get_model_by_id(target_model_key) or auto_meta
+                    if rec_raw:
+                        rec_data = json.loads(rec_raw)
+                        target_model_key = job_model_id or f"model-exec-{prefix}"
+                        from app.ml.model_registry import register_model, _model_dir
+                        auto_meta = {
+                            "model_id": target_model_key,
+                            "job_id": f"exec-{prefix}",
+                            "algorithm": "Code Studio Pipeline",
+                            "model_path": os.path.join(_model_dir(target_model_key), "model.joblib"),
+                            "dataset_id": rec_data.get("dataset_id") or "dataset.csv",
+                            "problem_type": "classification",
+                            "feature_columns": [],
+                            "status": "ACTIVE",
+                            "owner": "code-studio",
+                            "description": f"Auto-registered from execution ({rec_data.get('filename', 'train.py')})",
+                        }
+                        if rec_data.get("model_metadata") and isinstance(rec_data["model_metadata"], dict):
+                            auto_meta.update(rec_data["model_metadata"])
+                        register_model(auto_meta)
+                        job_model_id = target_model_key
+                        registry_meta = get_model_by_id(target_model_key) or auto_meta
+            finally:
+                try:
+                    r.close()
+                except Exception:
+                    pass
         except Exception as redis_exc:
             logger.warning("Redis fallback lookup failed for %s: %s", job_model_id, redis_exc)
 
@@ -576,11 +618,11 @@ async def create_local_deployment(
                 )
         except HTTPException:
             raise
-        except Exception:
+        except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Model artifact binary for '{job_model_id}' not found on disk.",
-            )
+            ) from exc
 
     logs.append(_log_entry(f"Model artifact binary verified: {artifact_id}", event="ARTIFACT_LOADED"))
 
@@ -601,13 +643,22 @@ async def create_local_deployment(
             _dataset_sample_for_schema = pd.read_csv(_csv_path, nrows=50)
     except Exception:
         pass
-    input_schema, _ = _build_input_schema(
+    input_schema, sample_inputs = _build_input_schema(
         feature_columns,
         registry_meta,
         loaded_model=_loaded_model_for_schema,
         dataset_sample=_dataset_sample_for_schema,
     )
     logs.append(_log_entry(f"Input schema built for {len(feature_columns)} features.", event="INPUT_SCHEMA_LOADED"))
+
+    algo_display = algorithm.replace("_", " ").title()
+    try:
+        from app.ml.algorithm_factory import ALGORITHM_REGISTRY
+        if algorithm in ALGORITHM_REGISTRY:
+            algo_display = ALGORITHM_REGISTRY[algorithm].display_name
+    except Exception:
+        pass
+    dataset_display_name = os.path.basename(_csv_path) if _csv_path else (dataset_id or "Training Dataset")
 
     # Compute baseline feature distributions for production drift monitoring
     baseline_dist = {}
@@ -628,6 +679,10 @@ async def create_local_deployment(
         "port": 8000,
         "timeout_seconds": 30,
         "baseline_distribution": baseline_dist,
+        "sample_inputs": sample_inputs,
+        "metrics": registry_meta.get("metrics"),
+        "dataset_name": dataset_display_name,
+        "algorithm_display_name": algo_display,
         **(payload.configuration or {}),
     }
 
@@ -913,7 +968,13 @@ async def redeploy_local_deployment(
         dep.target_column = meta.get("target_column", dep.target_column)
         dep.feature_columns = meta.get("feature_columns", dep.feature_columns)
         dep.model_path = new_path
-        dep.input_schema, _ = _build_input_schema(dep.feature_columns, meta)
+        rebuilt_schema, rebuilt_samples = _build_input_schema(dep.feature_columns, meta)
+        dep.input_schema = rebuilt_schema
+        cfg = dict(dep.configuration or {})
+        cfg["sample_inputs"] = rebuilt_samples
+        if meta.get("metrics") is not None:
+            cfg["metrics"] = meta.get("metrics")
+        dep.configuration = cfg
     else:
         logs.append(_log_entry("Redeploying current model artifact into cache...", event="DEPLOYMENT_REDEPLOYED"))
 
@@ -1019,10 +1080,10 @@ async def predict_local(
         )
 
     validation_errors: List[str] = []
-    # Check if a rich input schema already exists on the deployment
+    # Check if an input schema already exists on the deployment
     stored_schema = dep.input_schema or {}
     schema = dict(stored_schema)
-    if not schema or all(v.get("type") == "numeric" for v in schema.values()):
+    if not schema:
         try:
             from app.ml.inference_engine import load_model as _load_for_validation
             from app.ml.model_registry import get_model_by_id as _reg_for_validation
@@ -1101,10 +1162,11 @@ async def predict_local(
             detail=err_detail,
         )
 
-    # 3. Inference Execution
+    # 3. Inference Execution (offloaded from event loop)
     t_start = time.perf_counter()
     try:
-        result = predict(
+        result = await asyncio.to_thread(
+            predict,
             data=sanitized_inputs,
             model_id=dep.model_id,
         )
@@ -1112,17 +1174,17 @@ async def predict_local(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Model could not be loaded for prediction: {exc}",
-        )
+        ) from exc
     except InferenceValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Input validation failed: {exc}",
-        )
+        ) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Inference execution failed: {exc}",
-        )
+        ) from exc
 
     latency_ms = (time.perf_counter() - t_start) * 1000.0
     prediction_val = result.get("prediction")
@@ -1146,13 +1208,19 @@ async def predict_local(
     )
     db.add(history_rec)
 
-    # 5. Telemetry & Log
-    dep.total_predictions = (dep.total_predictions or 0) + 1
+    # 5. Telemetry & Log (atomic prediction counter increment)
     log_msg = f"Prediction: {prediction_val} (latency={latency_ms:.1f}ms, confidence={confidence_val if confidence_val is not None else 'N/A'})"
     current_logs = list(dep.logs or [])
     current_logs.append(_log_entry(log_msg, event="PREDICTION_COMPLETED"))
-    dep.logs = current_logs[-100:]
 
+    await db.execute(
+        update(LocalDeployment)
+        .where(LocalDeployment.id == dep.id)
+        .values(
+            total_predictions=func.coalesce(LocalDeployment.total_predictions, 0) + 1,
+            logs=current_logs[-100:],
+        )
+    )
     await db.commit()
     await db.refresh(dep)
 
@@ -1287,7 +1355,8 @@ async def predict_batch_local(
 
     # 2. Run inference via inference_engine
     try:
-        res = predict_batch(
+        res = await asyncio.to_thread(
+            predict_batch,
             data=data,
             model_id=dep.model_id,
             return_probabilities=return_probabilities,
@@ -1298,17 +1367,17 @@ async def predict_batch_local(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Model artifact unavailable for batch inference: {exc}",
-        )
+        ) from exc
     except InferenceValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Batch input validation failed: {exc}",
-        )
+        ) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Batch inference failed: {exc}",
-        )
+        ) from exc
 
     total_samples = res.get("total_samples", 0)
     successful = res.get("successful_predictions", 0)
@@ -1338,13 +1407,19 @@ async def predict_batch_local(
         confidences = [item.get("confidence") for item in all_preds if item.get("confidence") is not None]
         avg_conf = float(np.mean(confidences)) if confidences else None
 
-    # 6. Update deployment telemetry and logs
-    dep.total_predictions = (dep.total_predictions or 0) + total_samples
+    # 6. Update deployment telemetry and logs (atomic counter increment)
     log_msg = f"Batch scoring: {total_samples} samples scored in {latency_ms:.1f}ms ({successful} successful)"
     current_logs = list(dep.logs or [])
     current_logs.append(_log_entry(log_msg, event="BATCH_PREDICTION_COMPLETED"))
-    dep.logs = current_logs[-100:]
 
+    await db.execute(
+        update(LocalDeployment)
+        .where(LocalDeployment.id == dep.id)
+        .values(
+            total_predictions=func.coalesce(LocalDeployment.total_predictions, 0) + total_samples,
+            logs=current_logs[-100:],
+        )
+    )
     await db.commit()
     await db.refresh(dep)
 
@@ -1424,11 +1499,7 @@ async def get_deployment_drift_report(
 ) -> Dict[str, Any]:
     """Retrieve real-time drift analysis and serving telemetry for a deployment."""
     dep = await _get_deployment(deployment_id, db)
-    if dep.owner_id and dep.owner_id != owner_id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have access to this deployment.",
-        )
+    _assert_owner(dep, owner_id)
 
     # If baseline is missing from configuration, attempt to compute and persist it
     config = dict(dep.configuration or {})
@@ -1484,15 +1555,11 @@ async def simulate_deployment_drift(
     target_feature: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Generate an isolated simulated drift analysis with synthetic production samples to preview drift detection.
-    
+
     Runs entirely in-memory and never writes to real prediction logs or databases.
     """
     dep = await _get_deployment(deployment_id, db)
-    if dep.owner_id and dep.owner_id != owner_id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have access to this deployment.",
-        )
+    _assert_owner(dep, owner_id)
 
     config = dep.configuration or {}
     baseline = config.get("baseline_distribution", {})

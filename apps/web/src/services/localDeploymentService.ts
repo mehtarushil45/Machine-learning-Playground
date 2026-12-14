@@ -35,6 +35,9 @@ export interface LogEntry {
   severity?: string;
 }
 
+export type FeatureInputValue = string | number | boolean | null | undefined;
+export type PredictionValue = string | number | boolean | null;
+
 export interface LocalDeploymentResponse {
   deployment_id: string;
   job_id: string;
@@ -49,7 +52,7 @@ export interface LocalDeploymentResponse {
   target_column: string;
   feature_columns: string[];
   input_schema: Record<string, FeatureSchemaEntry>;
-  configuration: Record<string, any>;
+  configuration: Record<string, unknown>;
   error_message?: string | null;
   started_at?: string | null;
   stopped_at?: string | null;
@@ -57,16 +60,17 @@ export interface LocalDeploymentResponse {
   logs: LogEntry[];
   total_predictions: number;
   endpoint_path: string;
-  sample_inputs?: Record<string, any> | null;
-  metrics?: Record<string, any> | null;
+  sample_inputs?: Record<string, FeatureInputValue> | null;
+  metrics?: Record<string, number> | null;
   dataset_name?: string | null;
   algorithm_display_name?: string | null;
+  is_classroom_slot?: boolean;
 }
 
 export interface LocalDeploymentCreate {
   job_id: string;
   name?: string;
-  configuration?: Record<string, any>;
+  configuration?: Record<string, unknown>;
 }
 
 export interface LocalDeploymentRedeploy {
@@ -76,7 +80,7 @@ export interface LocalDeploymentRedeploy {
 }
 
 export interface LocalPredictRequest {
-  inputs: Record<string, any>;
+  inputs: Record<string, FeatureInputValue>;
 }
 
 export interface LocalPredictResponse {
@@ -85,7 +89,7 @@ export interface LocalPredictResponse {
   job_id: string;
   model_id: string;
   model_version: string;
-  prediction: any;
+  prediction: PredictionValue;
   probabilities?: Record<string, number> | null;
   confidence?: number | null;
   problem_type: string;
@@ -99,8 +103,8 @@ export interface PredictionHistoryItem {
   deployment_id: string;
   model_id: string;
   model_version: string;
-  inputs: Record<string, any>;
-  prediction: any;
+  inputs: Record<string, FeatureInputValue>;
+  prediction: PredictionValue;
   confidence?: number | null;
   probabilities?: Record<string, number> | null;
   latency_ms: number;
@@ -123,7 +127,7 @@ export interface ModelVersionOption {
 
 export interface BatchPredictionPreviewRow {
   row_index: number;
-  prediction: any;
+  prediction: PredictionValue;
   confidence?: number | null;
   probabilities?: Record<string, number> | null;
 }
@@ -157,11 +161,11 @@ export const LocalDeploymentService = {
    * Returns RUNNING status if artifact is found and model loads successfully.
    */
   create: (
-    source: string | { jobId?: string; modelId?: string; name?: string; configuration?: Record<string, any> },
+    source: string | { jobId?: string; modelId?: string; name?: string; configuration?: Record<string, unknown> },
     name = 'Local Deployment',
-    configuration?: Record<string, any>
+    configuration?: Record<string, unknown>
   ): Promise<LocalDeploymentResponse> => {
-    let payload: Record<string, any>;
+    let payload: Record<string, unknown>;
     if (typeof source === 'object' && source !== null) {
       payload = {
         job_id: source.jobId,
@@ -220,7 +224,7 @@ export const LocalDeploymentService = {
   /** Execute a prediction against a RUNNING deployment with strict backend validation. */
   predict: (
     deploymentId: string,
-    inputs: Record<string, any>
+    inputs: Record<string, unknown>
   ): Promise<LocalPredictResponse> =>
     request<LocalPredictResponse>(`/local-deployments/${deploymentId}/predict`, {
       method: 'POST',
@@ -259,7 +263,7 @@ export const LocalDeploymentService = {
   /** Execute batch prediction with a list of JSON records. */
   predictBatchJson: (
     deploymentId: string,
-    data: Record<string, any>[],
+    data: Record<string, unknown>[],
     batchSize = 1000
   ): Promise<LocalBatchPredictResponse> =>
     request<LocalBatchPredictResponse>(`/local-deployments/${deploymentId}/predict-batch-json`, {
@@ -270,7 +274,7 @@ export const LocalDeploymentService = {
   /** Download pre-formatted template CSV for a deployment. */
   downloadTemplateCsv: async (deploymentId: string, filename = 'template.csv'): Promise<void> => {
     const token = getInMemoryAccessToken();
-    const res = await fetch(`/api/v1/local-deployments/${deploymentId}/template-csv`, {
+    const res = await fetch(apiClient.getUrl(`/local-deployments/${deploymentId}/template-csv`), {
       credentials: 'include',
       headers: {
         'X-ML-Auth': '1',
@@ -292,9 +296,7 @@ export const LocalDeploymentService = {
   /** Download generated enriched batch prediction CSV file with authentication. */
   downloadEnrichedCsv: async (downloadUrl: string, filename = 'enriched_predictions.csv'): Promise<void> => {
     const token = getInMemoryAccessToken();
-    const finalUrl = downloadUrl.startsWith('http') || downloadUrl.startsWith('/api')
-      ? downloadUrl
-      : `/api/v1${downloadUrl.startsWith('/') ? '' : '/'}${downloadUrl}`;
+    const finalUrl = apiClient.getUrl(downloadUrl);
 
     const res = await fetch(finalUrl, {
       credentials: 'include',
@@ -399,7 +401,7 @@ export interface DeploymentDriftReport {
   smoothing_constant?: number;
   performance_confirmed?: boolean;
   alert_badge_label?: string | null;
-  live_performance?: any;
+  live_performance?: Record<string, number | string | boolean | null> | null;
   drift_over_time?: Record<string, RollingWindowTrend[]>;
   retrain_context?: DeploymentDrrainContext | null;
   is_simulation?: boolean;

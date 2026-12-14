@@ -1,5 +1,5 @@
 import { AlertCircle, Info, ArrowUpRight } from 'lucide-react'
-import { useLearning } from '../context/LearningContext'
+import { useLearning } from '../context/learningContextStore'
 import { HeadsUpCard } from '../rules/types'
 
 interface HeadsUpCardsContainerProps {

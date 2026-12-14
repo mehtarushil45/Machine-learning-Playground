@@ -16,9 +16,8 @@ from fastapi import HTTPException
 
 from app.database import AsyncSessionLocal, engine
 from app.models.local_deployment import LocalDeployment, LocalDeploymentStatus
-from app.models.local_prediction_history import LocalPredictionHistory
 import app.services.local_deployment_service as svc
-from app.schemas.local_deployment import LocalPredictRequest, LocalDeploymentRedeploy
+from app.schemas.local_deployment import LocalPredictRequest
 
 
 @pytest.fixture(autouse=True)

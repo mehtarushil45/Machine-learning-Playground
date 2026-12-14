@@ -1,6 +1,7 @@
 export * from './rules/types'
 export * from './rules/registry'
 export * from './context/LearningContext'
+export * from './context/learningContextStore'
 export * from './components/HeadsUpCardsContainer'
 export * from './components/LearningModeToggle'
 export * from './components/PanelLearningCollapsible'

@@ -7,9 +7,7 @@ Verifies that:
 4. All BaseModel classes in `app.schemas` generate valid JSON schemas without error.
 """
 
-import importlib
 import inspect
-import pytest
 from pydantic import BaseModel
 
 

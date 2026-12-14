@@ -12,7 +12,7 @@ import logging
 from typing import Any, Dict
 import uuid
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from services.worker.celery_app import celery_app
 from services.api.app.ml.engine import execute_ml_training_pipeline_sync
@@ -38,15 +38,17 @@ async def _update_job_status_in_db(
         job_uuid = uuid.UUID(job_id_str)
         now = datetime.now(timezone.utc)
         async with get_worker_session() as db:
-            stmt = select(Job).where(Job.id == job_uuid)
+            stmt = select(Job).where(Job.id == job_uuid, Job.is_deleted == False)  # noqa: E712
             res = await db.execute(stmt)
             job = res.scalar_one_or_none()
-            if job:
+            if job and job.status != JobStatusEnum.CANCELLED.value:
                 job.status = status_val
                 job.progress = progress
                 job.current_stage = stage
                 job.message = message
                 job.updated_at = now
+                if status_val == JobStatusEnum.RUNNING.value and job.started_at is None:
+                    job.started_at = now
                 if error_msg:
                     job.error_message = error_msg
                 if model_path:

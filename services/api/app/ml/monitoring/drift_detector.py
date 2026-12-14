@@ -13,11 +13,10 @@ Minimum 50 records required before evaluation.
 from __future__ import annotations
 
 import logging
-import math
 import statistics
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 logger = logging.getLogger("apex_ml.monitoring.drift_detector")
 

@@ -16,6 +16,7 @@ import sys
 from typing import Any, Dict
 import uuid
 
+import redis.asyncio as aioredis
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -37,7 +38,6 @@ from app.ml.recommendation_engine import (
     run_recommendation_benchmark,
 )
 from app.models.recommendation import RecommendationJob, RecommendationJobStatus
-from app.redis_client import get_redis
 
 logger = logging.getLogger("apex_ml.recommendation_task")
 
@@ -59,12 +59,14 @@ async def get_worker_session():
         future=True,
     )
     session_maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    async with session_maker() as session:
-        try:
-            yield session
-        finally:
-            await session.close()
-    await engine.dispose()
+    try:
+        async with session_maker() as session:
+            try:
+                yield session
+            finally:
+                await session.close()
+    finally:
+        await engine.dispose()
 
 
 class JobCancelledException(Exception):
@@ -73,14 +75,25 @@ class JobCancelledException(Exception):
 
 
 async def _is_job_cancelled(job_id: str) -> bool:
-    """Check Redis for a cancellation token."""
+    """Check Redis for a cancellation token using a loop-isolated client."""
+    r = None
     try:
-        r = await get_redis()
-        if r is not None:
-            val = await r.get(f"recommendation:cancel:{job_id}")
-            return val is not None
+        r = aioredis.from_url(
+            settings.redis_url,
+            decode_responses=True,
+            socket_connect_timeout=2,
+            socket_timeout=2,
+        )
+        val = await r.get(f"recommendation:cancel:{job_id}")
+        return val is not None
     except Exception as exc:
         logger.debug("Redis cancellation check error: %s", exc)
+    finally:
+        if r is not None:
+            try:
+                await r.aclose()
+            except Exception:
+                pass
     return False
 
 
@@ -230,9 +243,10 @@ async def _execute_recommendation_job_async(job_id_str: str) -> Dict[str, Any]:
                 logger.debug("Failed stage progress update for %s: %s", job_uuid, exc_inner)
 
         try:
-            asyncio.run_coroutine_threadsafe(_do_db_stage_update(), loop)
-        except Exception:
-            loop.create_task(_do_db_stage_update())
+            if not loop.is_closed():
+                asyncio.run_coroutine_threadsafe(_do_db_stage_update(), loop)
+        except Exception as exc_sched:
+            logger.debug("Stage progress scheduling skipped for %s: %s", job_uuid, exc_sched)
 
     def stage_callback(stage_name: str, progress_pct: float) -> None:
         target_status = getattr(RecommendationJobStatus, stage_name, None)

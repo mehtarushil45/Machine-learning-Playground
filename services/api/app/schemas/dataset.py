@@ -24,7 +24,7 @@ class DatasetResponse(BaseModel):
     content_hash: str | None = None
     file_format: str = "csv"
     organisation_id: uuid.UUID
-    user_id: uuid.UUID
+    user_id: uuid.UUID | None = None
     created_at: datetime
     updated_at: datetime
 

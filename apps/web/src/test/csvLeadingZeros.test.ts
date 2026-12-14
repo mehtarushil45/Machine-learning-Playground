@@ -126,7 +126,10 @@ describe('inferAndCastColumnTypes — leading-zero preservation', () => {
       errors: [],
       meta: makeParseMeta(['zip_code', 'population']),
     }
-    const dataset = createDatasetFromParseResults(mockParseResult as any, 'test.csv')
+    const dataset = createDatasetFromParseResults(
+      mockParseResult as unknown as Parameters<typeof createDatasetFromParseResults>[0],
+      'test.csv'
+    )
     // ZIP codes must be preserved as strings
     expect(dataset.rows[0].zip_code).toBe('02134')
     expect(dataset.rows[1].zip_code).toBe('07001')

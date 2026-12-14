@@ -597,7 +597,8 @@ async def get_workspace_files(project_id: str, current_user: CurrentUser) -> Wor
     _verify_workspace_access(project_id, current_user)
     ensure_project_workspace(project_id)
     files = list_workspace_files(project_id)
-    return WorkspaceFilesResponse(project_id=project_id, files=files)
+    file_items = [WorkspaceFileItem(**item) if isinstance(item, dict) else item for item in files]
+    return WorkspaceFilesResponse(project_id=project_id, files=file_items)
 
 
 @router.get("/workspaces/{project_id}/file", response_model=WorkspaceFileContentResponse, summary="Read workspace file")

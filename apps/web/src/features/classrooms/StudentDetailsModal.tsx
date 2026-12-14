@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { X, UserCheck, Shield, Lock, AlertCircle, ArrowRight } from 'lucide-react';
 import { ClassroomService, type MemberDetailsResponse, type SaveMemberDetailsRequest } from '../../services/api';
+import { extractErrorMessage } from '../../utils/errorUtils';
 
 interface StudentDetailsModalProps {
   classroomId: string;
@@ -77,8 +78,8 @@ export const StudentDetailsModal: React.FC<StudentDetailsModalProps> = ({
       const res = await ClassroomService.saveMyDetails(classroomId, payload);
       onShowToast?.('Details Saved', 'Your exam enrollment details have been saved.', 'success');
       onSaved(res);
-    } catch (err: any) {
-      setErrorMsg(err.message || 'Failed to save details. Check enrollment number.');
+    } catch (err: unknown) {
+      setErrorMsg(extractErrorMessage(err, 'Failed to save details. Check enrollment number.'));
     } finally {
       setIsSubmitting(false);
     }

@@ -13,20 +13,10 @@ Implements all verification criteria from Prompt Parts A through I:
 
 from __future__ import annotations
 
-import asyncio
-import io
-import csv
-import re
-import secrets
 import uuid
-from datetime import datetime, timezone, timedelta
-from typing import Any, Dict
 from starlette.requests import Request
 
-MOCK_REQUEST = Request({"type": "http", "client": ("127.0.0.1", 50000), "headers": []})
-
 import pytest
-from sqlalchemy import select
 from sqlalchemy.pool import NullPool
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 
@@ -36,11 +26,6 @@ from app.models.classroom import (
     Classroom,
     ClassroomMember,
     ClassroomRole,
-    ClassroomAuditLog,
-    ClassroomCodeSnapshot,
-    Assignment,
-    Submission,
-    SubmissionStatus,
 )
 from app.models.user import User, UserRole
 from app.services.classroom_code_service import (
@@ -55,7 +40,6 @@ from app.routers.classrooms import (
     preview_join_code,
     join_classroom_by_code,
     save_my_details,
-    get_my_details,
     get_exam_lobby,
     start_classroom_exam,
     enter_exam_workspace,
@@ -63,18 +47,14 @@ from app.routers.classrooms import (
     export_roster_csv,
     owner_edit_member_details,
     remove_participant,
-    grant_time_extension,
-    reopen_submission,
     reset_join_code,
-    toggle_join_code,
 )
 from app.schemas.classroom import (
     JoinClassroomRequest,
     SaveMemberDetailsRequest,
-    TimeExtensionRequest,
-    ReopenSubmissionRequest,
 )
 
+MOCK_REQUEST = Request({"type": "http", "client": ("127.0.0.1", 50000), "headers": []})
 test_engine = create_async_engine(settings.database_url, poolclass=NullPool)
 TestSessionLocal = async_sessionmaker(bind=test_engine, class_=AsyncSession, expire_on_commit=False)
 

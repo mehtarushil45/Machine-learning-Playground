@@ -138,7 +138,9 @@ function CodeBlockCard({
       navigator.clipboard.writeText(code);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    } catch {}
+    } catch {
+      // ignore clipboard write errors
+    }
   };
 
   const handleAccept = () => {

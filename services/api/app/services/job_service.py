@@ -14,14 +14,14 @@ from datetime import datetime, timezone
 import logging
 import os
 import socket
-import sys
+import threading
 from typing import Any, Callable, Coroutine, Dict, List, Optional, cast
 import uuid
 
 import pandas as pd
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import AsyncSessionLocal
@@ -37,11 +37,10 @@ from app.ml.dataset_loader import (
 )
 from app.ml.problem_detector import (
     ProblemType,
-    detect_problem_type,
     detect_problem_type_from_series,
 )
 from app.models.job import Job
-from app.models.recommendation import RecommendationJob, RecommendationJobStatus
+from app.models.recommendation import RecommendationJob
 from app.schemas.job import (
     JobCancelResponse,
     JobListResponse,
@@ -56,6 +55,29 @@ logger = logging.getLogger("apex_job_service")
 
 # In-memory store — preserved for test compatibility & fast lookup
 _JOBS_STORE: Dict[str, JobResponse] = {}
+_JOBS_LOCK = threading.RLock()
+_TERMINAL_JOB_STATUSES = frozenset({
+    JobStatusEnum.COMPLETED.value,
+    JobStatusEnum.FAILED.value,
+    JobStatusEnum.CANCELLED.value,
+})
+
+
+async def _resolve_dataset_uuid(
+    db: AsyncSession, dataset_id: Optional[str]
+) -> Optional[uuid.UUID]:
+    """Return existing Dataset.id UUID if valid and present in DB, else None."""
+    if not dataset_id:
+        return None
+    try:
+        candidate_ds_uuid = uuid.UUID(str(dataset_id))
+        from app.models.dataset import Dataset as DatasetModel
+        d_check = await db.execute(select(DatasetModel.id).where(DatasetModel.id == candidate_ds_uuid))
+        if d_check.scalar_one_or_none() is not None:
+            return candidate_ds_uuid
+    except Exception:
+        pass
+    return None
 
 
 def _validate_dataset_schema_and_features(request: TrainingRequest) -> List[str]:
@@ -208,15 +230,21 @@ async def _validate_recommendation_provenance(
         )
 
     if db is None:
-        return
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database session unavailable to verify recommendation provenance.",
+        )
 
     stmt = select(RecommendationJob).where(RecommendationJob.id == rec_uuid)
     if organisation_id:
         try:
             org_uuid = uuid.UUID(organisation_id)
             stmt = stmt.where(RecommendationJob.organisation_id == org_uuid)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid organisation_id format (must be UUID).",
+            ) from exc
 
     result = await db.execute(stmt)
     rec_job = result.scalar_one_or_none()
@@ -355,32 +383,38 @@ def update_job_state(
     metadata_update: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Write live progress update into PostgreSQL DB and in-memory _JOBS_STORE."""
-    # 1. In-memory update
+    # 1. In-memory update (protected by lock; never overwrite terminal state)
     try:
-        if job_id in _JOBS_STORE:
-            current_job = _JOBS_STORE[job_id]
-            if current_job.status != JobStatusEnum.CANCELLED.value:
-                now = datetime.now(timezone.utc)
-                new_meta = dict(current_job.metadata)
-                if metadata_update:
-                    new_meta.update(metadata_update)
+        with _JOBS_LOCK:
+            if job_id in _JOBS_STORE:
+                current_job = _JOBS_STORE[job_id]
+                if current_job.status not in _TERMINAL_JOB_STATUSES:
+                    now = datetime.now(timezone.utc)
+                    new_meta = dict(current_job.metadata)
+                    if metadata_update:
+                        new_meta.update(metadata_update)
 
-                updated_job = current_job.model_copy(
-                    update={
-                        "status": status_val,
-                        "progress": pct,
-                        "current_stage": stage_name,
-                        "message": message,
-                        "estimated_seconds": estimated_seconds,
-                        "error_message": error_msg,
-                        "updated_at": now,
-                        "completed_at": (
-                            now if status_val == JobStatusEnum.COMPLETED.value else None
-                        ),
-                        "metadata": new_meta,
-                    }
-                )
-                _JOBS_STORE[job_id] = updated_job
+                    started_val = current_job.started_at
+                    if started_val is None and status_val == JobStatusEnum.RUNNING.value:
+                        started_val = now
+
+                    updated_job = current_job.model_copy(
+                        update={
+                            "status": status_val,
+                            "progress": pct,
+                            "current_stage": stage_name,
+                            "message": message,
+                            "estimated_seconds": estimated_seconds,
+                            "error_message": error_msg,
+                            "started_at": started_val,
+                            "updated_at": now,
+                            "completed_at": (
+                                now if status_val == JobStatusEnum.COMPLETED.value else current_job.completed_at
+                            ),
+                            "metadata": new_meta,
+                        }
+                    )
+                    _JOBS_STORE[job_id] = updated_job
     except Exception as exc:
         logger.warning("In-memory job state update failed for %s: %s", job_id, exc)
 
@@ -394,25 +428,40 @@ def update_job_state(
                 return
 
             session = AsyncSessionLocal()
-            stmt = select(Job).where(Job.id == job_uuid, Job.is_deleted == False)
+            stmt = select(Job).where(Job.id == job_uuid, Job.is_deleted == False)  # noqa: E712
             res = await session.execute(stmt)
             db_job = res.scalar_one_or_none()
-            if db_job and db_job.status != JobStatusEnum.CANCELLED.value:
+            if db_job and db_job.status not in _TERMINAL_JOB_STATUSES:
                 now = datetime.now(timezone.utc)
-                db_job.status = status_val
-                db_job.progress = pct
-                db_job.current_stage = stage_name
-                db_job.message = message
-                db_job.estimated_seconds = estimated_seconds
-                db_job.updated_at = now
+                values: Dict[str, Any] = {
+                    "status": status_val,
+                    "progress": pct,
+                    "current_stage": stage_name,
+                    "message": message,
+                    "estimated_seconds": estimated_seconds,
+                    "updated_at": now,
+                }
                 if error_msg is not None:
-                    db_job.error_message = error_msg
+                    values["error_message"] = error_msg
+                if status_val == JobStatusEnum.RUNNING.value and db_job.started_at is None:
+                    values["started_at"] = now
                 if status_val == JobStatusEnum.COMPLETED.value:
-                    db_job.completed_at = now
+                    values["completed_at"] = now
                 if metadata_update:
                     current_meta = dict(db_job.job_metadata or {})
                     current_meta.update(metadata_update)
-                    db_job.job_metadata = current_meta
+                    values["job_metadata"] = current_meta
+
+                upd_stmt = (
+                    update(Job)
+                    .where(
+                        Job.id == job_uuid,
+                        Job.is_deleted == False,  # noqa: E712
+                        Job.status.notin_(list(_TERMINAL_JOB_STATUSES)),
+                    )
+                    .values(**values)
+                )
+                await session.execute(upd_stmt)
                 await session.commit()
         except Exception as err:
             logger.warning("DB job state update failed for %s: %s", job_id, err)
@@ -507,7 +556,7 @@ class JobService:
             status=JobStatusEnum.QUEUED.value,
             created_at=now,
             updated_at=now,
-            started_at=now,
+            started_at=None,
             job_type="training",
             algorithm=algorithm_display_name,
             target_column=request.target_column,
@@ -521,7 +570,8 @@ class JobService:
             owner_id=user_id,
             metadata=config,
         )
-        _JOBS_STORE[job_id] = job_resp
+        with _JOBS_LOCK:
+            _JOBS_STORE[job_id] = job_resp
 
         if db is not None:
             user_uuid = None
@@ -535,16 +585,7 @@ class JobService:
                 user_uuid = None
 
             try:
-                dataset_uuid = None
-                if request.dataset_id:
-                    try:
-                        candidate_ds_uuid = uuid.UUID(request.dataset_id)
-                        from app.models.dataset import Dataset as DatasetModel
-                        d_check = await db.execute(select(DatasetModel.id).where(DatasetModel.id == candidate_ds_uuid))
-                        if d_check.scalar_one_or_none() is not None:
-                            dataset_uuid = candidate_ds_uuid
-                    except Exception:
-                        dataset_uuid = None
+                dataset_uuid = await _resolve_dataset_uuid(db, request.dataset_id)
 
                 db_job = Job(
                     id=job_uuid,
@@ -564,7 +605,8 @@ class JobService:
                 await db.commit()
                 await db.refresh(db_job)
                 job_resp = job_to_response(db_job)
-                _JOBS_STORE[job_id] = job_resp
+                with _JOBS_LOCK:
+                    _JOBS_STORE[job_id] = job_resp
                 logger.info("Job %s persisted to PostgreSQL DB.", job_id)
             except HTTPException:
                 raise
@@ -631,7 +673,7 @@ class JobService:
             try:
                 stmt = (
                     select(Job)
-                    .where(Job.owner_id == user_id, Job.is_deleted == False)
+                    .where(Job.owner_id == user_id, Job.is_deleted == False)  # noqa: E712
                     .order_by(Job.created_at.desc())
                 )
                 res = await db.execute(stmt)
@@ -674,7 +716,7 @@ class JobService:
         if db is not None:
             try:
                 job_uuid = uuid.UUID(job_id)
-                stmt = select(Job).where(Job.id == job_uuid, Job.is_deleted == False)
+                stmt = select(Job).where(Job.id == job_uuid, Job.is_deleted == False)  # noqa: E712
                 res = await db.execute(stmt)
                 db_job = res.scalar_one_or_none()
             except HTTPException:
@@ -685,7 +727,7 @@ class JobService:
             try:
                 job_uuid = uuid.UUID(job_id)
                 async with AsyncSessionLocal() as session:
-                    stmt = select(Job).where(Job.id == job_uuid, Job.is_deleted == False)
+                    stmt = select(Job).where(Job.id == job_uuid, Job.is_deleted == False)  # noqa: E712
                     res = await session.execute(stmt)
                     db_job = res.scalar_one_or_none()
             except HTTPException:
@@ -779,16 +821,34 @@ class JobService:
             except Exception as db_exc:
                 logger.warning("DB cancel_job update failed for %s: %s", job_id, db_exc)
 
-        if job_id in _JOBS_STORE:
-            _JOBS_STORE[job_id] = _JOBS_STORE[job_id].model_copy(
-                update={
-                    "status": JobStatusEnum.CANCELLED.value,
-                    "current_stage": "Job execution cancelled by user",
-                    "message": "Job cancelled prior to completion.",
-                    "cancelled_at": now,
-                    "updated_at": now,
-                }
-            )
+        with _JOBS_LOCK:
+            if job_id in _JOBS_STORE:
+                _JOBS_STORE[job_id] = _JOBS_STORE[job_id].model_copy(
+                    update={
+                        "status": JobStatusEnum.CANCELLED.value,
+                        "current_stage": "Job execution cancelled by user",
+                        "message": "Job cancelled prior to completion.",
+                        "cancelled_at": now,
+                        "updated_at": now,
+                    }
+                )
+
+        # Best-effort cross-process cancellation signal in Redis for Celery workers
+        if is_redis_available():
+            try:
+                import redis
+                from app.config import settings
+                r_url = getattr(settings, "redis_url", None) or os.getenv("REDIS_URL", "redis://localhost:6379/0")
+                r = redis.from_url(r_url, decode_responses=True, socket_timeout=1.5)
+                try:
+                    r.set(f"mlpg:job:cancel:{job_id}", "1", ex=3600)
+                finally:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+            except Exception as redis_exc:
+                logger.debug("Redis cancel signal failed for %s: %s", job_id, redis_exc)
 
         logger.info("Job %s cancelled by user %s.", job_id, user_id)
         return JobCancelResponse(
@@ -844,7 +904,8 @@ class JobService:
             metadata=config,
         )
 
-        _JOBS_STORE[new_job_id] = retried_job
+        with _JOBS_LOCK:
+            _JOBS_STORE[new_job_id] = retried_job
 
         if db is not None:
             user_uuid = None
@@ -854,13 +915,14 @@ class JobService:
                 pass
 
             try:
+                dataset_uuid = await _resolve_dataset_uuid(db, original_job.dataset_id)
                 db_job = Job(
                     id=new_job_uuid,
-                    dataset_id=original_job.dataset_id,
+                    dataset_id=dataset_uuid,
                     status=JobStatusEnum.QUEUED.value,
                     created_at=now,
                     updated_at=now,
-                    started_at=now,
+                    started_at=None,
                     job_type=original_job.job_type,
                     algorithm=original_job.algorithm,
                     target_column=original_job.target_column,
@@ -880,10 +942,15 @@ class JobService:
                 await db.commit()
                 await db.refresh(db_job)
                 retried_job = job_to_response(db_job)
-                _JOBS_STORE[new_job_id] = retried_job
+                with _JOBS_LOCK:
+                    _JOBS_STORE[new_job_id] = retried_job
             except HTTPException:
                 raise
             except Exception as db_exc:
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
                 logger.warning("DB retry_job insert failed: %s", db_exc)
 
         logger.info(
@@ -918,7 +985,7 @@ class JobService:
         *,
         user_id: str,
     ) -> dict[str, str]:
-        job_resp = await self._get_job_impl(db, job_id, user_id=user_id)
+        await self._get_job_impl(db, job_id, user_id=user_id)
         if db is not None:
             try:
                 job_uuid = uuid.UUID(job_id)

@@ -218,7 +218,6 @@ def load_dataset_dataframe(
 
     try:
         from app.ingestion.storage_backend import get_configured_backend
-        from app.ingestion.minio_backend import MinIOStorageBackend
 
         backend = get_configured_backend()
     except Exception as exc:

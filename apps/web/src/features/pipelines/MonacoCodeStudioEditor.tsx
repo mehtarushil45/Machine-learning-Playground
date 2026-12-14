@@ -19,6 +19,7 @@ import {
   getSignatureHelp,
   type DatasetColumnInfo,
 } from './mlCodeIntelligence';
+import { isTestEnvironment } from '../../utils/envUtils';
 
 export interface CodeDiagnostic {
   line: number;
@@ -52,11 +53,7 @@ export interface MonacoCodeStudioEditorProps {
 }
 
 // Check if running inside Vitest / JSDOM test environment
-const isTestEnv =
-  typeof window !== 'undefined' &&
-  (Boolean((window as any).VITEST) ||
-    Boolean((window as any).__vitest_worker__) ||
-    process.env.NODE_ENV === 'test');
+const isTestEnv = isTestEnvironment();
 
 // Global live schema context so Monaco language providers ALWAYS reflect the active dataset,
 // even across component remounts, route changes, or dataset switches.
@@ -70,6 +67,24 @@ const globalSchemaContext = {
 
 let globalProvidersRegistered = false;
 
+interface MonacoWordAtPosition {
+  word: string;
+  startColumn: number;
+  endColumn: number;
+}
+
+interface MonacoPosition {
+  lineNumber: number;
+  column: number;
+}
+
+interface MonacoTextModel {
+  getValue: () => string;
+  getLineContent: (lineNumber: number) => string;
+  getWordUntilPosition: (position: MonacoPosition) => MonacoWordAtPosition;
+  getWordAtPosition: (position: MonacoPosition) => MonacoWordAtPosition | null;
+}
+
 function registerGlobalMonacoProviders(monaco: Monaco) {
   if (globalProvidersRegistered) return;
   globalProvidersRegistered = true;
@@ -77,7 +92,7 @@ function registerGlobalMonacoProviders(monaco: Monaco) {
   // 2a. Schema-Aware Completion Provider (5.1 & 5.3)
   monaco.languages.registerCompletionItemProvider('python', {
     triggerCharacters: ['"', "'", '[', '.', ' '],
-    provideCompletionItems: (model: any, position: any) => {
+    provideCompletionItems: (model: MonacoTextModel, position: MonacoPosition) => {
       const word = model.getWordUntilPosition(position);
       const range = {
         startLineNumber: position.lineNumber,
@@ -115,7 +130,7 @@ function registerGlobalMonacoProviders(monaco: Monaco) {
 
   // 2b. Hover Provider from Pinned Library Docstrings & Schema (5.2)
   monaco.languages.registerHoverProvider('python', {
-    provideHover: (model: any, position: any) => {
+    provideHover: (model: MonacoTextModel, position: MonacoPosition) => {
       const word = model.getWordAtPosition(position);
       if (!word || !word.word) return null;
 
@@ -143,7 +158,7 @@ function registerGlobalMonacoProviders(monaco: Monaco) {
   // 2c. Signature Help Provider for scikit-learn Functions (5.2)
   monaco.languages.registerSignatureHelpProvider('python', {
     signatureHelpTriggerCharacters: ['(', ','],
-    provideSignatureHelp: (model: any, position: any) => {
+    provideSignatureHelp: (model: MonacoTextModel, position: MonacoPosition) => {
       const lineText = model.getLineContent(position.lineNumber);
       const sigResult = getSignatureHelp(lineText, position.column);
       if (!sigResult) return null;
@@ -188,17 +203,10 @@ export const MonacoCodeStudioEditor: React.FC<MonacoCodeStudioEditorProps> = ({
   isLearningMode = false,
   onInsertSnippetExplanation,
 }) => {
-  const editorRef = useRef<any>(null);
+  const editorRef = useRef<Parameters<OnMount>[0] | null>(null);
   const monacoRef = useRef<Monaco | null>(null);
 
-  // Synchronize global live schema context on EVERY render and prop change
-  globalSchemaContext.datasetColumns = datasetColumns || [];
-  globalSchemaContext.datasetName = datasetName || '';
-  globalSchemaContext.selectedTarget = selectedTarget || null;
-  globalSchemaContext.selectedFeatures = selectedFeatures || [];
-  globalSchemaContext.isLearningMode = Boolean(isLearningMode);
-
-  // Keep live references to active dataset schema and learning mode for Monaco callbacks
+  // Synchronize live schema context in an effect (never mutate refs/globals during render)
   const datasetColumnsRef = useRef(datasetColumns);
   const datasetNameRef = useRef(datasetName);
   const selectedTargetRef = useRef(selectedTarget);
@@ -206,12 +214,20 @@ export const MonacoCodeStudioEditor: React.FC<MonacoCodeStudioEditorProps> = ({
   const isLearningModeRef = useRef(isLearningMode);
   const onInsertSnippetExplanationRef = useRef(onInsertSnippetExplanation);
 
-  datasetColumnsRef.current = datasetColumns;
-  datasetNameRef.current = datasetName;
-  selectedTargetRef.current = selectedTarget;
-  selectedFeaturesRef.current = selectedFeatures;
-  isLearningModeRef.current = isLearningMode;
-  onInsertSnippetExplanationRef.current = onInsertSnippetExplanation;
+  useEffect(() => {
+    globalSchemaContext.datasetColumns = datasetColumns || [];
+    globalSchemaContext.datasetName = datasetName || '';
+    globalSchemaContext.selectedTarget = selectedTarget || null;
+    globalSchemaContext.selectedFeatures = selectedFeatures || [];
+    globalSchemaContext.isLearningMode = Boolean(isLearningMode);
+
+    datasetColumnsRef.current = datasetColumns;
+    datasetNameRef.current = datasetName;
+    selectedTargetRef.current = selectedTarget;
+    selectedFeaturesRef.current = selectedFeatures;
+    isLearningModeRef.current = isLearningMode;
+    onInsertSnippetExplanationRef.current = onInsertSnippetExplanation;
+  }, [datasetColumns, datasetName, selectedTarget, selectedFeatures, isLearningMode, onInsertSnippetExplanation]);
 
   // Configure custom dark theme and Python language completions
   const handleBeforeMount: BeforeMount = (monaco) => {
@@ -325,7 +341,9 @@ export const MonacoCodeStudioEditor: React.FC<MonacoCodeStudioEditorProps> = ({
         column: Math.max(1, targetPosition.col || 1),
       });
       editorRef.current.focus();
-    } catch {}
+    } catch {
+      // ignore Monaco focus errors when unmounted
+    }
   }, [targetPosition]);
 
   // Handle fallback in test runner environments (JSDOM / Vitest)

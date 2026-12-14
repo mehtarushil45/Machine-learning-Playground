@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Iterable, Protocol, runtime_checkable
+from typing import Iterable, Optional, Protocol, runtime_checkable
 
 from app.config import settings
 from app.core.security import resolve_safe_path, validate_safe_id
@@ -271,7 +271,7 @@ class LocalFileSystemBackend:
 # ---------------------------------------------------------------------------
 
 
-_CACHED_BACKEND: "StorageBackend" | None = None
+_CACHED_BACKEND: Optional[StorageBackend] = None
 
 
 def get_configured_backend() -> "StorageBackend":

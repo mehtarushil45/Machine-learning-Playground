@@ -19,7 +19,7 @@ import { useProject } from '../../providers/ProjectContext';
 import { fetchJobDetails, subscribeToJobProgressSSE, pollJobUntilDone } from '../../services/jobService';
 import { ExperimentLeaderboard } from './ExperimentLeaderboard';
 import { ThresholdOptimizer } from './ThresholdOptimizer';
-import { FeatureImportanceCard } from './FeatureImportanceCard';
+import { FeatureImportanceCard, type FeatureImportanceItem } from './FeatureImportanceCard';
 import type { JobEntity } from '../../types/job';
 import type { PlatformTab } from '../../App';
 import { parsePipelineTargetAndConfig } from '../../utils/codeParser';
@@ -223,19 +223,34 @@ export const TrainingResultsPage = memo(function TrainingResultsPage({ onNavigat
   const { learningMode } = useLearning();
 
   const [job, setJob] = useState<JobEntity | null>(activeJob);
+  const [prevActiveJob, setPrevActiveJob] = useState<JobEntity | null>(activeJob);
+  if (activeJob !== prevActiveJob) {
+    setPrevActiveJob(activeJob);
+    setJob(activeJob);
+  }
   const [activeView, setActiveView] = useState<'overview' | 'leaderboard'>('overview');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const fetchedRef = useRef<string | null>(null);
+  const jobRef = useRef<JobEntity | null>(job);
+  const trainingConfigRef = useRef(trainingConfig);
+  useEffect(() => {
+    jobRef.current = job;
+  }, [job]);
+  useEffect(() => {
+    trainingConfigRef.current = trainingConfig;
+  }, [trainingConfig]);
 
-  useEffect(() => { setJob(activeJob); }, [activeJob?.job_id, activeJob?.status]);
+  const currentJobId = job?.job_id;
+  const currentJobStatus = job?.status;
+  const currentJobHasMetrics = Boolean(job?.metadata?.metrics);
 
   useEffect(() => {
-    if (!job) return;
+    if (!currentJobId || !currentJobStatus) return;
     const terminal = ['COMPLETED', 'FAILED', 'CANCELLED'];
-    if (terminal.includes(job.status)) {
-      if (job.status === 'COMPLETED' && !job.metadata?.metrics && fetchedRef.current !== job.job_id) {
-        fetchedRef.current = job.job_id;
-        fetchJobDetails(job.job_id).then((full) => {
+    if (terminal.includes(currentJobStatus)) {
+      if (currentJobStatus === 'COMPLETED' && !currentJobHasMetrics && fetchedRef.current !== currentJobId) {
+        fetchedRef.current = currentJobId;
+        fetchJobDetails(currentJobId).then((full) => {
           if (full) { setJob(full); setActiveJob(full); if (setFileJob && activeExperimentFile) setFileJob(activeExperimentFile, full); }
         }).catch(() => {});
       }
@@ -243,37 +258,48 @@ export const TrainingResultsPage = memo(function TrainingResultsPage({ onNavigat
     }
     let ok = true;
     const ctrl = new AbortController();
-    fetchJobDetails(job.job_id).then((fresh) => {
+    fetchJobDetails(currentJobId).then((fresh) => {
       if (fresh && ok && terminal.includes(fresh.status)) {
         setJob(fresh); setActiveJob(fresh);
         if (setFileJob && activeExperimentFile) setFileJob(activeExperimentFile, fresh);
         ctrl.abort();
       }
     }).catch(() => {});
-    const unsub = subscribeToJobProgressSSE(job.job_id, {
+    const unsub = subscribeToJobProgressSSE(currentJobId, {
       onProgress: (live) => {
         if (!ok) return;
-        setJob((prev) => {
-          if (!prev) return prev;
-          const term = ['COMPLETED','FAILED','CANCELLED'];
-          if (term.includes(prev.status) && !term.includes(live.status)) return prev;
-          const n = { ...prev, status:live.status, progress:live.progress, current_stage:live.current_stage, estimated_seconds:live.estimated_seconds_remaining };
-          setActiveJob(n);
-          if (setFileJob && activeExperimentFile) setFileJob(activeExperimentFile, n);
-          if (live.status === 'COMPLETED' && fetchedRef.current !== prev.job_id) {
-            fetchedRef.current = prev.job_id;
-            fetchJobDetails(prev.job_id).then((full) => {
-              if (full && ok) { setJob(full); setActiveJob(full); if (setFileJob && activeExperimentFile) setFileJob(activeExperimentFile, full); }
-            }).catch(() => {});
-          }
-          return n;
-        });
+        const term = ['COMPLETED', 'FAILED', 'CANCELLED'];
+        const currentPrev = jobRef.current;
+        if (!currentPrev) return;
+        if (term.includes(currentPrev.status) && !term.includes(live.status)) return;
+        const n = {
+          ...currentPrev,
+          status: live.status,
+          progress: live.progress,
+          current_stage: live.current_stage,
+          estimated_seconds: live.estimated_seconds_remaining,
+        };
+        setJob(n);
+        setActiveJob(n);
+        if (setFileJob && activeExperimentFile) setFileJob(activeExperimentFile, n);
+        if (live.status === 'COMPLETED' && fetchedRef.current !== currentPrev.job_id) {
+          fetchedRef.current = currentPrev.job_id;
+          fetchJobDetails(currentPrev.job_id)
+            .then((full) => {
+              if (full && ok) {
+                setJob(full);
+                setActiveJob(full);
+                if (setFileJob && activeExperimentFile) setFileJob(activeExperimentFile, full);
+              }
+            })
+            .catch(() => {});
+        }
       },
       onComplete: async () => {
         if (!ok) return;
         ctrl.abort();
-        fetchedRef.current = job.job_id;
-        const full = await fetchJobDetails(job.job_id).catch(() => null);
+        fetchedRef.current = currentJobId;
+        const full = await fetchJobDetails(currentJobId).catch(() => null);
         if (full && ok) {
           setJob(full); setActiveJob(full);
           if (setFileJob && activeExperimentFile) setFileJob(activeExperimentFile, full);
@@ -281,13 +307,13 @@ export const TrainingResultsPage = memo(function TrainingResultsPage({ onNavigat
         }
       },
     });
-    pollJobUntilDone(job.job_id, (p) => {
+    pollJobUntilDone(currentJobId, (p) => {
       if (!ok) return;
       setJob(p); setActiveJob(p);
       if (setFileJob && activeExperimentFile) setFileJob(activeExperimentFile, p);
     }, ctrl.signal).catch(() => {});
     return () => { ok = false; ctrl.abort(); unsub(); };
-  }, [job?.job_id, activeExperimentFile, setActiveJob, setFileJob, onShowToast]);
+  }, [currentJobId, currentJobStatus, currentJobHasMetrics, activeExperimentFile, setActiveJob, setFileJob, onShowToast]);
 
   const fileList = useMemo(() => {
     const keys = Object.keys(experimentFiles || {});
@@ -303,10 +329,25 @@ export const TrainingResultsPage = memo(function TrainingResultsPage({ onNavigat
     const activeCode = experimentFiles?.[activeExperimentFile];
     if (!activeCode) return;
     const parsed = parsePipelineTargetAndConfig(activeCode);
-    if (parsed.target && parsed.target !== (job?.target_column || trainingConfig?.target_column)) {
-      if (job) { const s = { ...job, target_column: parsed.target }; setJob(s); setActiveJob(s); if (setFileJob && activeExperimentFile) setFileJob(activeExperimentFile, s); }
-      if (trainingConfig) setTrainingConfig({ ...trainingConfig, target_column: parsed.target });
-      setSelectedTarget(parsed.target);
+    const currentTarget = jobRef.current?.target_column || trainingConfigRef.current?.target_column;
+    if (parsed.target && parsed.target !== currentTarget) {
+      let cancelled = false;
+      Promise.resolve().then(() => {
+        if (cancelled) return;
+        const curJob = jobRef.current;
+        const curCfg = trainingConfigRef.current;
+        if (curJob) {
+          const s = { ...curJob, target_column: parsed.target! };
+          setJob(s);
+          setActiveJob(s);
+          if (setFileJob && activeExperimentFile) setFileJob(activeExperimentFile, s);
+        }
+        if (curCfg) setTrainingConfig({ ...curCfg, target_column: parsed.target! });
+        setSelectedTarget(parsed.target!);
+      });
+      return () => {
+        cancelled = true;
+      };
     }
   }, [activeExperimentFile, experimentFiles, job?.target_column, trainingConfig?.target_column, setActiveJob, setFileJob, setSelectedTarget, setTrainingConfig]);
 
@@ -360,7 +401,7 @@ export const TrainingResultsPage = memo(function TrainingResultsPage({ onNavigat
     );
   }
 
-  const metrics = (job.metadata?.metrics || (job as any).metrics) as Record<string, number | string> | undefined;
+  const metrics = (job.metadata?.metrics || job.metrics) as Record<string, number | string> | undefined;
   const isRunning = !['COMPLETED','FAILED','CANCELLED'].includes(job.status);
   const pk = metrics ? getPrimary(metrics) : null;
   const pv = pk !== null && metrics ? metrics[pk] : null;
@@ -375,11 +416,14 @@ export const TrainingResultsPage = memo(function TrainingResultsPage({ onNavigat
   const actualSplit = trainingConfig?.train_test_split ?? 0.8;
   const datasetName = trainingConfig?.dataset_name || job.dataset_id || '--';
   const featureCols = job.feature_columns?.length ? job.feature_columns : trainingConfig?.feature_columns || [];
-  const datasetRowCount = dataset?.rowCount ?? dataset?.rows?.length ?? ((job?.metadata as any)?.row_count as number | undefined) ?? ((trainingConfig as any)?.row_count as number | undefined);
+  const metaRowCount = typeof job.metadata?.row_count === 'number' ? job.metadata.row_count : undefined;
+  const configRowCount = trainingConfig && 'row_count' in trainingConfig ? (trainingConfig as { row_count?: number }).row_count : undefined;
+  const datasetRowCount = dataset?.rowCount ?? dataset?.rows?.length ?? metaRowCount ?? configRowCount;
   const hasUnreliableMetrics = metrics ? Object.values(metrics).some((v) => typeof v === 'number' && !Number.isFinite(v)) : false;
   const isTinyDataset = datasetRowCount !== undefined && datasetRowCount < 50;
   const showReliabilityWarning = hasUnreliableMetrics || isTinyDataset;
-  const isClassification = (job.metadata?.problem_type as string)?.includes('classification') || (trainingConfig as any)?.task_type === 'classification' || trainingConfig?.algorithm?.includes('classifier') || (metrics && ('accuracy' in metrics || 'f1_score' in metrics || 'f1' in metrics));
+  const configTaskType = trainingConfig && 'task_type' in trainingConfig ? (trainingConfig as { task_type?: string }).task_type : undefined;
+  const isClassification = (job.metadata?.problem_type as string)?.includes('classification') || configTaskType === 'classification' || trainingConfig?.algorithm?.includes('classifier') || (metrics && ('accuracy' in metrics || 'f1_score' in metrics || 'f1' in metrics));
   const trainPct = Math.round(actualSplit * 100);
   const testPct = 100 - trainPct;
   const trainRows = datasetRowCount != null ? Math.round(datasetRowCount * actualSplit) : null;
@@ -778,9 +822,9 @@ export const TrainingResultsPage = memo(function TrainingResultsPage({ onNavigat
                     className="border-0 bg-transparent p-0"
                     taskType={isClassification?'classification':'regression'}
                     modelScore={typeof(metrics?.accuracy??pv)==='number'?Number(metrics?.accuracy??pv):undefined}
-                    baselineScore={isClassification?(typeof(job as any).baseline_accuracy==='number'?(job as any).baseline_accuracy:0.50):0.0}
+                    baselineScore={isClassification?(typeof(job as JobEntity & { baseline_accuracy?: number }).baseline_accuracy==='number'?(job as JobEntity & { baseline_accuracy?: number }).baseline_accuracy:undefined):0.0}
                     testSampleSize={testRows??undefined}
-                    wilsonInterval={(job as any).wilson_ci}
+                    wilsonInterval={(job as JobEntity & { wilson_ci?: [number, number] }).wilson_ci}
                   />
                 </div>
               )}
@@ -801,7 +845,7 @@ export const TrainingResultsPage = memo(function TrainingResultsPage({ onNavigat
           {featureCols.length > 0 && (
             <div style={{ padding:'20px 24px', borderBottom:'1px solid '+T.border, flexShrink:0 }}>
               <FeatureImportanceCard
-                featureImportance={job.metadata?.feature_importance as any}
+                featureImportance={job.metadata?.feature_importance as FeatureImportanceItem[] | undefined}
                 featureColumns={featureCols}
               />
             </div>

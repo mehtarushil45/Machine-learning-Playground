@@ -5,10 +5,9 @@ Platform-wide maintenance mode, read-only mode, scheduled windows, and history.
 
 from __future__ import annotations
 
-import json
 import os
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List
 
 from app.admin._storage import MAINTENANCE_DIR, atomic_write, ensure_dir, get_lock
 from app.schemas.admin import MaintenanceConfig, MaintenanceHistoryEntry

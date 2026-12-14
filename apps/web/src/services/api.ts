@@ -13,10 +13,10 @@
  *   - Learner Portfolios & Cryptographic QR Certificate Verification
  */
 
-import { apiClient, AuthExpiredError, ApiError, ApiTimeoutError } from './apiClient'
-export { apiClient, AuthExpiredError, ApiError, ApiTimeoutError }
+import { apiClient, AuthExpiredError, ApiError, ApiTimeoutError, type RequestOptions } from './apiClient'
+export { apiClient, AuthExpiredError, ApiError, ApiTimeoutError, type RequestOptions }
 
-async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+async function request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
   return apiClient.request<T>(endpoint, options)
 }
 
@@ -24,11 +24,13 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 // 1. Visual Pipeline & View-as-Code API
 // ---------------------------------------------------------------------------
 
+export type ScalarValue = string | number | boolean | null;
+
 export interface PipelineNodeConfig {
   node_id: string;
   type: string;
   name: string;
-  params: Record<string, any>;
+  params: Record<string, unknown>;
 }
 
 export interface PipelineDAG {
@@ -99,7 +101,7 @@ export interface GlobalExplainabilityResponse {
 
 export interface FeatureContribution {
   feature_name: string;
-  feature_value: any;
+  feature_value: ScalarValue;
   contribution_score: number;
   impact_direction: string;
   plain_language_reason: string;
@@ -108,7 +110,7 @@ export interface FeatureContribution {
 export interface LocalExplainabilityResponse {
   prediction_id: string;
   model_id: string;
-  prediction: any;
+  prediction: ScalarValue;
   confidence?: number;
   base_value: number;
   contributions: FeatureContribution[];
@@ -137,15 +139,15 @@ export interface FairnessAuditResponse {
 
 export interface FeatureChange {
   feature_name: string;
-  original_value: any;
-  new_value: any;
+  original_value: ScalarValue;
+  new_value: ScalarValue;
   delta: number;
   impact: string;
 }
 
 export interface WhatIfResponse {
-  original_prediction: any;
-  desired_prediction: any;
+  original_prediction: ScalarValue;
+  desired_prediction: ScalarValue;
   is_outcome_achieved: boolean;
   new_confidence: number;
   suggested_changes: FeatureChange[];
@@ -160,13 +162,19 @@ export const ExplainabilityService = {
       signal,
     }),
 
-  getLocalExplainability: (sample: Record<string, any>, modelId?: string) =>
+  getLocalExplainability: (sample: Record<string, unknown>, modelId?: string) =>
     request<LocalExplainabilityResponse>('/explainability/local', {
       method: 'POST',
       body: JSON.stringify({ sample, model_id: modelId }),
     }),
 
-  auditFairness: (sampleData: any[], sensitiveColumn: string, privilegedGroup: any, unprivilegedGroup: any, modelId?: string) =>
+  auditFairness: (
+    sampleData: Record<string, unknown>[],
+    sensitiveColumn: string,
+    privilegedGroup: ScalarValue,
+    unprivilegedGroup: ScalarValue,
+    modelId?: string
+  ) =>
     request<FairnessAuditResponse>('/explainability/fairness', {
       method: 'POST',
       body: JSON.stringify({
@@ -178,7 +186,7 @@ export const ExplainabilityService = {
       }),
     }),
 
-  simulateWhatIf: (sample: Record<string, any>, desiredOutcome: any, modelId?: string) =>
+  simulateWhatIf: (sample: Record<string, unknown>, desiredOutcome: ScalarValue, modelId?: string) =>
     request<WhatIfResponse>('/explainability/what-if', {
       method: 'POST',
       body: JSON.stringify({ sample, desired_outcome: desiredOutcome, model_id: modelId }),
@@ -215,6 +223,15 @@ export interface LabExamInfo {
   classroom_id?: string;
 }
 
+export interface SubmissionReceipt {
+  submission_id?: string;
+  code_sha256?: string;
+  model_sha256?: string;
+  rubric_snapshot?: Record<string, unknown>;
+  guardrail_flags?: string[];
+  [key: string]: unknown;
+}
+
 export interface LabExamSession {
   exam_id: string;
   student_id: string;
@@ -225,7 +242,7 @@ export interface LabExamSession {
   grade_score?: number | null;
   submitted_at?: string | null;
   is_locked?: boolean;
-  submission_receipt?: any;
+  submission_receipt?: SubmissionReceipt | null;
 }
 
 export interface LabDeployResponse {
@@ -235,8 +252,9 @@ export interface LabDeployResponse {
   is_updated_in_place: boolean;
   status: string;
   endpoint_path: string;
-  sample_inputs: Record<string, any>;
-  input_schema: Record<string, any>;
+  feature_columns?: string[];
+  sample_inputs: Record<string, ScalarValue>;
+  input_schema: Record<string, { type?: string; categories?: string[]; [key: string]: unknown }>;
   metrics: Record<string, number>;
   version_count: number;
   logs: Array<{ ts: string; msg: string; event: string; severity?: string }>;
@@ -273,7 +291,7 @@ export interface LabSubmitResponse {
   submitted_at: string;
   code_sha256?: string;
   model_sha256?: string;
-  rubric_snapshot?: any;
+  rubric_snapshot?: Record<string, unknown>;
   reproducibility_verified?: boolean;
   guardrail_flags?: string[];
   message: string;
@@ -324,7 +342,7 @@ export interface ReproduceAuditResponse {
   reproduced_score: number;
   tolerance: number;
   verified: boolean;
-  reproduced_metrics: Record<string, any>;
+  reproduced_metrics: Record<string, number | string | boolean | null>;
   details: string;
 }
 
@@ -364,7 +382,7 @@ export interface ClassroomCreateEnhanced {
   assignment_title?: string;
   instructions?: string;
   starter_code?: string;
-  rubric_json?: any;
+  rubric_json?: Record<string, unknown>;
   allowed_divisions?: string[];
   allowed_batches?: string[];
   enrollment_format_hint?: string;
@@ -449,6 +467,18 @@ export interface RosterPaginationResponse {
   total_pages: number;
 }
 
+export interface RubricBreakdown {
+  min_accuracy?: number;
+  max_latency_ms?: number;
+  [key: string]: number | string | boolean | null | undefined;
+}
+
+export interface TimelineEventItem {
+  event: string;
+  timestamp: string;
+  details?: Record<string, unknown>;
+}
+
 export interface ParticipantInspectionResponse {
   classroom_id?: string;
   user_id: string;
@@ -459,11 +489,11 @@ export interface ParticipantInspectionResponse {
   status: string;
   starter_code?: string | null;
   final_code?: string | null;
-  rubric_breakdown?: Record<string, any> | null;
-  metrics_summary?: Record<string, any> | null;
-  metrics_and_summary?: Record<string, any> | null;
-  timeline?: Array<{ event: string; timestamp: string; details?: any }>;
-  event_timeline?: Array<{ event: string; timestamp: string; details?: any }>;
+  rubric_breakdown?: RubricBreakdown | null;
+  metrics_summary?: Record<string, number> | null;
+  metrics_and_summary?: Record<string, number> | null;
+  timeline?: TimelineEventItem[];
+  event_timeline?: TimelineEventItem[];
   reproducibility_verified?: boolean | null;
   reproduced_score?: number | null;
   grade_score?: number | null;
@@ -471,6 +501,52 @@ export interface ParticipantInspectionResponse {
   comments?: string | null;
   feedback?: string | null;
   submission_id?: string | null;
+}
+
+export interface ClassroomAssignmentRubric {
+  problem_type?: string;
+  evaluate_min_metric?: boolean;
+  min_accuracy?: number;
+  evaluate_max_latency?: boolean;
+  max_latency_ms?: number;
+  evaluate_guardrails?: boolean;
+  passing_score_percentage?: number;
+  duration_minutes?: number;
+  start_date?: string;
+  end_date?: string;
+  [key: string]: string | number | boolean | undefined;
+}
+
+export interface ClassroomAssignmentItem {
+  id: string;
+  classroom_id: string;
+  title: string;
+  description?: string | null;
+  dataset_id?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  due_date?: string | null;
+  rubric?: ClassroomAssignmentRubric;
+  max_score?: number;
+  learning_aids_enabled?: boolean;
+  [key: string]: unknown;
+}
+
+export interface ClassroomTemplateItem {
+  id?: string;
+  name: string;
+  description?: string;
+  config?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface LearningLessonSummary {
+  id: string;
+  number?: number;
+  title: string;
+  page_route?: string;
+  goal?: string;
+  [key: string]: unknown;
 }
 
 export const ClassroomService = {
@@ -547,24 +623,24 @@ export const ClassroomService = {
     ),
 
   getExamDatasetPreview: (examId: string) =>
-    request<{ file_name: string; columns: string[]; rows: Record<string, any>[]; row_count: number }>(
+    request<{ file_name: string; columns: string[]; rows: Record<string, ScalarValue>[]; row_count: number }>(
       `/classrooms/exams/${examId}/dataset-preview`
     ),
 
-  predictModel: (examId: string, deploymentId: string, inputs: Record<string, any>) =>
-    request<any>(`/classrooms/exams/${examId}/predict`, {
+  predictModel: (examId: string, deploymentId: string, inputs: Record<string, unknown>) =>
+    request<DeploymentPredictResponse>(`/classrooms/exams/${examId}/predict`, {
       method: 'POST',
       body: JSON.stringify({ deployment_id: deploymentId, inputs }),
     }),
 
   getLabDeployment: (examId: string) =>
-    request<any>(`/classrooms/exams/${examId}/deployment`),
+    request<LabDeployResponse>(`/classrooms/exams/${examId}/deployment`),
 
   // Enhanced Classroom Entry & Management Methods (Parts B-I)
   listMyClassrooms: () => request<MyClassroomsResponse>('/classrooms/my'),
 
   createClassroomEnhanced: (data: ClassroomCreateEnhanced) =>
-    request<any>('/classrooms/enhanced', {
+    request<ClassroomSummary>('/classrooms/enhanced', {
       method: 'POST',
       body: JSON.stringify(data),
     }),
@@ -591,12 +667,12 @@ export const ClassroomService = {
     request<ExamLobbyResponse>(`/classrooms/${classroomId}/lobby`),
 
   startClassroomExam: (classroomId: string) =>
-    request<any>(`/classrooms/${classroomId}/start-exam`, {
+    request<Record<string, unknown>>(`/classrooms/${classroomId}/start-exam`, {
       method: 'POST',
     }),
 
   enterExamWorkspace: (classroomId: string) =>
-    request<any>(`/classrooms/${classroomId}/enter-workspace`, {
+    request<Record<string, unknown>>(`/classrooms/${classroomId}/enter-workspace`, {
       method: 'POST',
     }),
 
@@ -625,13 +701,13 @@ export const ClassroomService = {
     return request<RosterPaginationResponse>(`/classrooms/${classroomId}/roster-paginated?${q.toString()}`);
   },
 
-  getRosterExportCsvUrl: (classroomId: string) => `/api/v1/classrooms/${classroomId}/roster/export.csv`,
+  getRosterExportCsvUrl: (classroomId: string) => apiClient.getUrl(`/classrooms/${classroomId}/roster/export.csv`),
 
   inspectParticipant: (classroomId: string, userId: string) =>
     request<ParticipantInspectionResponse>(`/classrooms/${classroomId}/participants/${userId}/inspect`),
 
   gradeParticipant: (classroomId: string, userId: string, data: { score: number; comments: string }) =>
-    request<any>(`/classrooms/${classroomId}/participants/${userId}/grade`, {
+    request<Record<string, unknown>>(`/classrooms/${classroomId}/participants/${userId}/grade`, {
       method: 'POST',
       body: JSON.stringify(data),
     }),
@@ -642,13 +718,13 @@ export const ClassroomService = {
     }),
 
   toggleJoinCode: (classroomId: string, active: boolean) =>
-    request<any>(`/classrooms/${classroomId}/toggle-join-code`, {
+    request<Record<string, unknown>>(`/classrooms/${classroomId}/toggle-join-code`, {
       method: 'POST',
       body: JSON.stringify({ active }),
     }),
 
   setMemberApproval: (classroomId: string, userId: string, approve: boolean) =>
-    request<any>(`/classrooms/${classroomId}/members/${userId}/approval`, {
+    request<Record<string, unknown>>(`/classrooms/${classroomId}/members/${userId}/approval`, {
       method: 'POST',
       body: JSON.stringify({
         action: approve ? 'approve' : 'decline',
@@ -657,7 +733,7 @@ export const ClassroomService = {
     }),
 
   grantTimeExtension: (classroomId: string, userId: string, minutes: number) =>
-    request<any>(`/classrooms/${classroomId}/members/${userId}/extension`, {
+    request<Record<string, unknown>>(`/classrooms/${classroomId}/members/${userId}/extension`, {
       method: 'POST',
       body: JSON.stringify({
         extension_minutes: minutes,
@@ -666,7 +742,7 @@ export const ClassroomService = {
     }),
 
   reopenSubmission: (classroomId: string, userId: string, reopen: boolean) =>
-    request<any>(`/classrooms/${classroomId}/members/${userId}/reopen`, {
+    request<Record<string, unknown>>(`/classrooms/${classroomId}/members/${userId}/reopen`, {
       method: 'POST',
       body: JSON.stringify({
         reason: 'Instructor reopened submission',
@@ -675,21 +751,21 @@ export const ClassroomService = {
     }),
 
   removeMember: (classroomId: string, userId: string) =>
-    request<any>(`/classrooms/${classroomId}/members/${userId}`, {
+    request<Record<string, unknown>>(`/classrooms/${classroomId}/members/${userId}`, {
       method: 'DELETE',
     }),
 
   archiveClassroom: (classroomId: string, isArchived: boolean) =>
-    request<any>(`/classrooms/${classroomId}/archive`, {
+    request<Record<string, unknown>>(`/classrooms/${classroomId}/archive`, {
       method: 'POST',
       body: JSON.stringify({ is_archived: isArchived }),
     }),
 
   // Legacy Instructor Management Methods (Parts B1-B6)
-  listClassrooms: () => request<any[]>('/classrooms'),
+  listClassrooms: () => request<ClassroomSummary[]>('/classrooms'),
 
   createClassroom: (data: { course_id: string; name: string; code: string; term?: string }) =>
-    request<any>('/classrooms', {
+    request<ClassroomSummary>('/classrooms', {
       method: 'POST',
       body: JSON.stringify(data),
     }),
@@ -697,16 +773,18 @@ export const ClassroomService = {
   getRoster: (classroomId: string) => request<ClassroomRosterMember[]>(`/classrooms/${classroomId}/roster`),
 
   inviteStudent: (classroomId: string, data: { email?: string; invite_code?: string; role?: string }) =>
-    request<any>(`/classrooms/${classroomId}/invite`, {
+    request<Record<string, unknown>>(`/classrooms/${classroomId}/invite`, {
       method: 'POST',
       body: JSON.stringify(data),
     }),
 
   listAssignments: (classroomId?: string) =>
-    request<any[]>(classroomId ? `/classrooms/assignments?classroom_id=${classroomId}` : '/classrooms/assignments'),
+    request<ClassroomAssignmentItem[]>(
+      classroomId ? `/classrooms/assignments?classroom_id=${classroomId}` : '/classrooms/assignments'
+    ),
 
-  createAssignment: (data: any) =>
-    request<any>('/classrooms/assignments', {
+  createAssignment: (data: Record<string, unknown>) =>
+    request<ClassroomAssignmentItem>('/classrooms/assignments', {
       method: 'POST',
       body: JSON.stringify(data),
     }),
@@ -714,7 +792,7 @@ export const ClassroomService = {
   getSubmissions: (assignmentId: string) =>
     request<SubmissionDashboardItem[]>(`/classrooms/assignments/${assignmentId}/submissions`),
 
-  getGradesCsvUrl: (assignmentId: string) => `/api/v1/classrooms/assignments/${assignmentId}/grades.csv`,
+  getGradesCsvUrl: (assignmentId: string) => apiClient.getUrl(`/classrooms/assignments/${assignmentId}/grades.csv`),
 
   auditReproducibility: (submissionId: string) =>
     request<ReproduceAuditResponse>(`/classrooms/submissions/${submissionId}/reproduce`, {
@@ -722,15 +800,15 @@ export const ClassroomService = {
     }),
 
   gradeSubmission: (submissionId: string, data: { score: number; comments: string }) =>
-    request<any>(`/classrooms/submissions/${submissionId}/grade`, {
+    request<Record<string, unknown>>(`/classrooms/submissions/${submissionId}/grade`, {
       method: 'POST',
       body: JSON.stringify(data),
     }),
 
-  listTemplates: () => request<any[]>('/classrooms/templates'),
+  listTemplates: () => request<ClassroomTemplateItem[]>('/classrooms/templates'),
 
-  saveTemplate: (data: any) =>
-    request<any>('/classrooms/templates', {
+  saveTemplate: (data: Record<string, unknown>) =>
+    request<ClassroomTemplateItem>('/classrooms/templates', {
       method: 'POST',
       body: JSON.stringify(data),
     }),
@@ -740,11 +818,11 @@ export const ClassroomService = {
       '/learning/progress/instructor-summary'
     ).catch(() => ({ total_students_active: 0, lesson_completion_counts: {} as Record<string, number> }));
 
-    const lessons = await request<any[]>('/learning/lessons').catch(() => []);
+    const lessons = await request<LearningLessonSummary[]>('/learning/lessons').catch(() => []);
 
     return {
       total_students_active: summary?.total_students_active || 0,
-      lessons: (lessons || []).map((l: any) => ({
+      lessons: (lessons || []).map((l) => ({
         lesson_id: l.id,
         lesson_number: l.number,
         lesson_title: l.title,
@@ -781,7 +859,7 @@ export interface IntegrationSnippets {
 }
 
 export interface DeploymentPredictResponse {
-  prediction: any;
+  prediction: ScalarValue;
   confidence?: number;
   probabilities?: Record<string, number>;
   latency_ms: number;
@@ -799,7 +877,7 @@ export const DeploymentService = {
 
   getSnippets: (deploymentId: string) => request<IntegrationSnippets>(`/deployments/${deploymentId}/snippets`),
 
-  predictWidget: (deploymentId: string, features: Record<string, any>, apiKey: string) =>
+  predictWidget: (deploymentId: string, features: Record<string, unknown>, apiKey: string) =>
     request<DeploymentPredictResponse>(`/deployments/${deploymentId}/predict`, {
       method: 'POST',
       headers: { 'X-API-Key': apiKey },
@@ -936,30 +1014,22 @@ export const CodeExecutionService = {
    * Returns the SSE stream URL for a given exec_id.
    * The caller is responsible for creating the EventSource connection.
    */
-  streamUrl: (execId: string) => `/api/v1/code-execution/${execId}/stream`,
+  streamUrl: (execId: string) => apiClient.getUrl(`/code-execution/${execId}/stream`),
 
   /**
    * Returns the direct download URL for complete raw execution output.
    */
-  downloadOutputUrl: (execId: string) => `/api/v1/code-execution/${execId}/output/download`,
+  downloadOutputUrl: (execId: string) => apiClient.getUrl(`/code-execution/${execId}/output/download`),
 
   /**
    * Returns the WebSocket stream URL for a given exec_id.
    */
-  wsStreamUrl: (execId: string) => {
-    if (typeof window === 'undefined') return `/api/v1/code-execution/${execId}/ws`;
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${protocol}//${window.location.host}/api/v1/code-execution/${execId}/ws`;
-  },
+  wsStreamUrl: (execId: string) => apiClient.getWsUrl(`/code-execution/${execId}/ws`),
 
   /**
    * Returns the WebSocket URL for live Python AST & pyflakes linter diagnostics.
    */
-  wsLintUrl: () => {
-    if (typeof window === 'undefined') return 'ws://127.0.0.1:8000/api/v1/code-execution/ws-lint';
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${protocol}//${window.location.host}/api/v1/code-execution/ws-lint`;
-  },
+  wsLintUrl: () => apiClient.getWsUrl('/code-execution/ws-lint'),
 
   /** List all files and directories in project workspace */
   listWorkspaceFiles: (projectId: string = 'default_project') =>
@@ -1029,21 +1099,40 @@ export const CodeExecutionService = {
 // 7. Student Learning Layer Service (Stories, Signals, Code Lint)
 // ---------------------------------------------------------------------------
 
+export interface CodeLintFinding {
+  line: number;
+  rule_id: string;
+  message: string;
+  severity?: string;
+}
+
+export interface LearningCodeLintResponse {
+  has_leakage?: boolean;
+  line_number?: number;
+  message?: string;
+  issues?: CodeLintFinding[];
+  valid?: boolean;
+  [key: string]: unknown;
+}
+
 export const LearningService = {
-  getInstructorSummary: () => request<any>('/learning/progress/instructor-summary'),
+  getInstructorSummary: () =>
+    request<{ total_students_active: number; lesson_completion_counts: Record<string, number> }>(
+      '/learning/progress/instructor-summary'
+    ),
   logSignal: (payload: { event_type: string; card_id?: string; lesson_id?: string; context_page?: string; learning_mode_enabled?: boolean }) =>
-    request<any>('/learning/signals', {
+    request<Record<string, unknown>>('/learning/signals', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   auditCode: (code: string, filename?: string) =>
-    request<any>('/learning/code-lint', {
+    request<LearningCodeLintResponse>('/learning/code-lint', {
       method: 'POST',
       body: JSON.stringify({ code, filename }),
     }),
-  getStories: () => request<any[]>('/learning/stories'),
+  getStories: () => request<Array<Record<string, unknown>>>('/learning/stories'),
   loadStory: (storyId: string) =>
-    request<any>(`/learning/stories/${storyId}/load`, {
+    request<Record<string, unknown>>(`/learning/stories/${storyId}/load`, {
       method: 'POST',
     }),
 };
@@ -1056,7 +1145,7 @@ export interface CopilotChatPayload {
   prompt: string;
   code_context?: string;
   dataset_name?: string;
-  dataset_schema?: Record<string, any>;
+  dataset_schema?: Record<string, unknown>;
   error_traceback?: string;
   chat_history?: Array<{ role: string; content: string }>;
   policy?: string;
@@ -1084,7 +1173,7 @@ export const CopilotApiService = {
       method: 'POST',
       body: JSON.stringify(payload),
       timeoutMs,
-    } as any),
+    }),
   getStatus: () => request<CopilotStatusResult>('/copilot/status'),
 };
 

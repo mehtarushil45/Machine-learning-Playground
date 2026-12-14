@@ -13,10 +13,9 @@ from __future__ import annotations
 
 import ast
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from app.schemas.pipeline import (
-    CodeGenerationRequest,
     CodeGenerationResponse,
     CodeStepExplanation,
     PipelineDAG,
@@ -241,6 +240,25 @@ _ALGO_CODE_MAP.update({
     "lightgbm_regressor": ("from lightgbm import LGBMRegressor", "LGBMRegressor", "regression"),
     "ridge_regressor": ("from sklearn.linear_model import Ridge", "Ridge", "regression"),
     "lasso_regressor": ("from sklearn.linear_model import Lasso", "Lasso", "regression"),
+    # Shorthand and normalized aliases
+    "xgb": ("from xgboost import XGBClassifier", "XGBClassifier", "classification"),
+    "xgbclassifier": ("from xgboost import XGBClassifier", "XGBClassifier", "classification"),
+    "xgbregressor": ("from xgboost import XGBRegressor", "XGBRegressor", "regression"),
+    "lgbm": ("from lightgbm import LGBMClassifier", "LGBMClassifier", "classification"),
+    "lgbmclassifier": ("from lightgbm import LGBMClassifier", "LGBMClassifier", "classification"),
+    "lgbmregressor": ("from lightgbm import LGBMRegressor", "LGBMRegressor", "regression"),
+    "lightgbm": ("from lightgbm import LGBMClassifier", "LGBMClassifier", "classification"),
+    "gaussiannb": ("from sklearn.naive_bayes import GaussianNB", "GaussianNB", "classification"),
+    "knearestneighborsclassifier": ("from sklearn.neighbors import KNeighborsClassifier", "KNeighborsClassifier", "classification"),
+    "knearestneighborsregressor": ("from sklearn.neighbors import KNeighborsRegressor", "KNeighborsRegressor", "regression"),
+    "supportvectorclassifier": ("from sklearn.svm import SVC", "SVC", "classification"),
+    "supportvectorregressor": ("from sklearn.svm import SVR", "SVR", "regression"),
+    "ridgeregressor": ("from sklearn.linear_model import Ridge", "Ridge", "regression"),
+    "lassoregressor": ("from sklearn.linear_model import Lasso", "Lasso", "regression"),
+    "extratreesclassifier": ("from sklearn.ensemble import ExtraTreesClassifier", "ExtraTreesClassifier", "classification"),
+    "extra_trees_classifier": ("from sklearn.ensemble import ExtraTreesClassifier", "ExtraTreesClassifier", "classification"),
+    "extratreesregressor": ("from sklearn.ensemble import ExtraTreesRegressor", "ExtraTreesRegressor", "regression"),
+    "extra_trees_regressor": ("from sklearn.ensemble import ExtraTreesRegressor", "ExtraTreesRegressor", "regression"),
 })
 
 
@@ -295,8 +313,9 @@ def generate_python_code(
             or algo_node.params.get("type")
             or algo_node.name
         ).lower().replace(" ", "").replace("-", "")
-        if algo_name_param in _ALGO_CODE_MAP:
-            imp_stmt, class_nm, problem_type = _ALGO_CODE_MAP[algo_name_param]
+        mapped = _ALGO_CODE_MAP.get(algo_name_param) or _ALGO_CODE_MAP.get(algo_name_param.replace("_", ""))
+        if mapped:
+            imp_stmt, class_nm, problem_type = mapped
             if imp_stmt not in imports:
                 imports.append(imp_stmt)
             algo_class_name = class_nm
@@ -361,10 +380,34 @@ y = df[target_col]"""
     )
     step_counter += 1
 
-    # Step 2: Data Preprocessing
+    # Step 2: Train / Test Split & Leakage-Safe Preprocessing Config
+    split_node = _find_node_by_category(pipeline.nodes, ["train_test_split", "split"])
+    test_size = float(split_node.params.get("test_size", 0.2)) if split_node else 0.2
+    random_seed = int(split_node.params.get("random_seed", 42)) if split_node else 42
+
+    step3_code = f"""# --- Step 2: Train-Test Split (before fitting any preprocessing) ---
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size={test_size}, random_state={random_seed}
+)
+X_train = X_train.copy()
+X_test = X_test.copy()"""
+
+    code_blocks.append("\n" + step3_code)
+    steps_explanation.append(
+        CodeStepExplanation(
+            step_number=step_counter,
+            node_id="train-test-split",
+            node_type="train_test_split",
+            title="Partition Data into Train & Test Sets",
+            explanation=f"Splits data into {int((1-test_size)*100)}% training and {int(test_size*100)}% testing subsets using seed {random_seed} before preprocessing to avoid data leakage.",
+            code_snippet=step3_code,
+        )
+    )
+    step_counter += 1
+
+    # Step 3: Data Preprocessing (ColumnTransformer)
     imputer_node = _find_node_by_category(pipeline.nodes, ["missing_value_handler", "imputer"])
     scaler_node = _find_node_by_category(pipeline.nodes, ["scaler", "scaling"])
-    encoder_node = _find_node_by_category(pipeline.nodes, ["encoder", "encoding"])
 
     num_steps: List[str] = []
     if imputer_node:
@@ -408,25 +451,26 @@ y = df[target_col]"""
             imports.append("from sklearn.preprocessing import StandardScaler")
             num_steps.append("('scaler', StandardScaler())")
 
-    step2_code = f"""# --- Step 2: Build Preprocessing Pipeline ---
-# Coerce numeric-convertible feature columns and partition features
+    step2_code = f"""# --- Step 3: Build Preprocessing Pipeline ---
+# Partition numeric vs categorical features using training split only (preserves NaNs for SimpleImputer)
+numeric_features = []
 for col in feature_cols:
-    if col in df.columns:
-        num_converted = pd.to_numeric(df[col], errors="coerce")
-        if pd.api.types.is_numeric_dtype(df[col]) or (num_converted.notna().sum() > 0.5 * len(df)):
-            df[col] = num_converted
+    if col in X_train.columns:
+        train_num = pd.to_numeric(X_train[col], errors="coerce")
+        if pd.api.types.is_numeric_dtype(df[col]) or (train_num.notna().sum() > 0.5 * len(X_train)):
+            X_train[col] = train_num
+            X_test[col] = pd.to_numeric(X_test[col], errors="coerce")
+            numeric_features.append(col)
 
-numeric_features = [
-    col for col in feature_cols if col in df.columns and pd.api.types.is_numeric_dtype(df[col])
-]
-# Filter categorical features to <= 50 unique values (prevents dimension explosion from IDs/dates)
+# Filter categorical features to <= 50 unique training values (prevents dimension explosion from IDs/dates)
 categorical_features = [
-    col for col in feature_cols if col in df.columns and col not in numeric_features and df[col].nunique() <= 50
+    col for col in feature_cols if col in X_train.columns and col not in numeric_features and X_train[col].nunique() <= 50
 ]
 
-# Ensure categorical columns are uniformly strings with missing values filled
+# Normalize non-null categorical values to string while keeping NaNs for pipeline imputer
 for col in categorical_features:
-    df[col] = df[col].fillna("missing").astype(str)
+    X_train[col] = X_train[col].where(X_train[col].isna(), X_train[col].astype(str))
+    X_test[col] = X_test[col].where(X_test[col].isna(), X_test[col].astype(str))
 
 transformers = []
 
@@ -455,31 +499,8 @@ preprocessor = ColumnTransformer(
             node_id="preprocessing",
             node_type="preprocessing",
             title="Configure Preprocessing Transformers",
-            explanation="Imputes and scales numeric features, and one-hot encodes categorical features without data type mismatch errors.",
+            explanation="Imputes and scales numeric features, and one-hot encodes categorical features inside the fitted pipeline.",
             code_snippet=step2_code,
-        )
-    )
-    step_counter += 1
-
-    # Step 3: Train / Test Split
-    split_node = _find_node_by_category(pipeline.nodes, ["train_test_split", "split"])
-    test_size = float(split_node.params.get("test_size", 0.2)) if split_node else 0.2
-    random_seed = int(split_node.params.get("random_seed", 42)) if split_node else 42
-
-    step3_code = f"""# --- Step 3: Train-Test Split ---
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size={test_size}, random_state={random_seed}
-)"""
-
-    code_blocks.append("\n" + step3_code)
-    steps_explanation.append(
-        CodeStepExplanation(
-            step_number=step_counter,
-            node_id="train-test-split",
-            node_type="train_test_split",
-            title="Partition Data into Train & Test Sets",
-            explanation=f"Splits data into {int((1-test_size)*100)}% training and {int(test_size*100)}% testing subsets using seed {random_seed}.",
-            code_snippet=step3_code,
         )
     )
     step_counter += 1

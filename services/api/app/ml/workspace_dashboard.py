@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Optional
 
 logger = logging.getLogger("apex_ml.workspace_dashboard")
 
@@ -291,7 +290,7 @@ async def get_dashboard(
 
 async def _agg_members(db, workspace_id: str) -> dict:
     from sqlalchemy import select
-    from app.models.workspace_member import WorkspaceMember, MemberStatus
+    from app.models.workspace_member import WorkspaceMember
 
     result = await db.execute(
         select(WorkspaceMember).where(

@@ -29,8 +29,6 @@ from app.admin import (
     list_active_workers,
     list_backups,
     list_feature_flags,
-    log_audit_event,
-    log_security_event,
     restore_backup,
     set_feature_flag,
     set_maintenance_config,

@@ -28,16 +28,16 @@ import json
 import logging
 import os
 import re
-import time
 from datetime import datetime, timezone
-from threading import Lock
-from typing import Any, Dict, List, Optional
+from threading import RLock
+from typing import Any, List, Optional
 
+from app.core.atomic_io import atomic_write_json
 from app.core.security import resolve_safe_path, validate_safe_id
 
 logger = logging.getLogger("apex_ml.monitoring.registry")
 
-_REGISTRY_LOCK = Lock()
+_REGISTRY_LOCK = RLock()
 
 # ---------------------------------------------------------------------------
 # Path helpers
@@ -86,61 +86,46 @@ def _actuals_dir(monitoring_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 def _atomic_write(path: str, data: Any) -> None:
-    """Write JSON atomically via tmp → os.replace()."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + f".{os.getpid()}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, default=str)
-        try:
-            os.replace(tmp, path)
-        except PermissionError:
-            time.sleep(0.01)
-            if os.path.exists(path):
-                os.remove(path)
-            os.replace(tmp, path)
-    except Exception:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-        raise
+    """Write JSON atomically via unique temp file -> os.replace()."""
+    atomic_write_json(path, data, lock=_REGISTRY_LOCK)
 
 
 def _read_json(path: str, default: Any = None) -> Any:
-    if not os.path.exists(path):
-        return default
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception as exc:
-        logger.error("Failed to read %s: %s", path, exc)
-        return default
+    with _REGISTRY_LOCK:
+        if not os.path.exists(path):
+            return default
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception as exc:
+            logger.error("Failed to read %s: %s", path, exc)
+            return default
 
 
 def _append_jsonl(path: str, record: dict) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, default=str) + "\n")
+    with _REGISTRY_LOCK:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, default=str) + "\n")
 
 
 def _read_jsonl(path: str) -> List[dict]:
-    if not os.path.exists(path):
-        return []
-    records = []
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line:
-                    try:
-                        records.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
-    except Exception as exc:
-        logger.error("Failed to read JSONL %s: %s", path, exc)
-    return records
+    with _REGISTRY_LOCK:
+        if not os.path.exists(path):
+            return []
+        records = []
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line:
+                        try:
+                            records.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            continue
+        except Exception as exc:
+            logger.error("Failed to read JSONL %s: %s", path, exc)
+        return records
 
 
 def _utc_now() -> str:
@@ -496,17 +481,18 @@ def find_active_alert(
     context_key: str,
 ) -> Optional[dict]:
     """Find unresolved alert by dedup key. For UPSERT strategy."""
-    idx_path = os.path.join(_alerts_dir(monitoring_id), "index.json")
-    idx = _read_json(idx_path, default=[])
-    for summary in idx:
-        if (
-            summary.get("alert_type") == alert_type
-            and summary.get("alert_subtype") == alert_subtype
-            and summary.get("context_key") == context_key
-            and not summary.get("resolved", False)
-        ):
-            # Load full alert
-            return get_alert(monitoring_id, summary["alert_id"])
+    with _REGISTRY_LOCK:
+        idx_path = os.path.join(_alerts_dir(monitoring_id), "index.json")
+        idx = _read_json(idx_path, default=[])
+        for summary in idx:
+            if (
+                summary.get("alert_type") == alert_type
+                and summary.get("alert_subtype") == alert_subtype
+                and summary.get("context_key") == context_key
+                and not summary.get("resolved", False)
+            ):
+                # Load full alert
+                return get_alert(monitoring_id, summary["alert_id"])
     return None
 
 

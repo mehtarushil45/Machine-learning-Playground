@@ -10,10 +10,9 @@ Verifies:
 import time
 import numpy as np
 import pandas as pd
-import pytest
-from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.model_selection import StratifiedKFold
 
-from app.ml.algorithm_factory import ALGORITHM_REGISTRY, AlgorithmDefinition
+from app.ml.algorithm_factory import ALGORITHM_REGISTRY
 from app.ml.recommendation_engine import (
     RecommendationConfig,
     RecommendationConstraints,
@@ -82,7 +81,7 @@ def test_global_time_budget_graceful_exhaustion():
     assert len(result.candidates) >= 2
 
     # Should contain limitation note noting time budget respect if screening broke early
-    any_budget_limitation = any("time budget" in lim.lower() for lim in result.limitations)
+    _ = any("time budget" in lim.lower() for lim in result.limitations)
     # Either screening finished within 1s or time budget limitation was added
     assert elapsed < 10.0, f"Benchmark exceeded safe cutoff: {elapsed:.2f}s"
 

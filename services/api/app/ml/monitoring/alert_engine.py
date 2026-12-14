@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import List, Dict, Any, Optional
+from typing import List, Optional
 
 from app.ml.monitoring import monitoring_registry
 from app.ml.monitoring.monitoring_models import make_alert
@@ -41,8 +41,13 @@ def evaluate_rule(rule: dict, report: dict, baseline_metrics: Optional[dict] = N
     metric_name = rule['metric']
     op = rule['operator']
     threshold = rule['threshold']
-    
-    actual_value = report.get('metrics', {}).get(metric_name)
+    check_section = rule.get('check')
+
+    actual_value = None
+    if isinstance(check_section, str) and isinstance(report.get(check_section), dict):
+        actual_value = report[check_section].get(metric_name)
+    if actual_value is None:
+        actual_value = report.get('metrics', {}).get(metric_name)
     if actual_value is None and metric_name in report:
         actual_value = report[metric_name]
     if actual_value is None and metric_name in report.get('latency', {}):
@@ -102,8 +107,7 @@ def make_dedup_key(monitoring_id: str, alert_type: str, alert_subtype: str, cont
 def create_alert_with_dedup(monitoring_id: str, deployment_id: str, model_id: str, alert_type: str, alert_subtype: str, severity: str, title: str, message: str, context_key: str, report_id: str, metric_name: Optional[str], metric_value: Optional[float], threshold: Optional[float], context: Optional[dict]) -> dict:
     
     existing = monitoring_registry.find_active_alert(monitoring_id, alert_type, alert_subtype, context_key)
-    now_str = datetime.now(timezone.utc).isoformat()
-    
+
     if existing:
         updates = {
             "metric_value": metric_value,
@@ -148,15 +152,16 @@ def dispatch_alert(alert: dict, alert_config: dict) -> List[str]:
 
 def process_report_alerts(monitoring_id: str, deployment_id: str, model_id: str, report: dict, report_type: str, alert_config: dict, baseline_metrics: Optional[dict] = None) -> List[dict]:
     triggered = evaluate_rules(alert_config, report, report_type, baseline_metrics)
-    
+    normalized_type = report_type.upper()
+
     created_alerts = []
     for t in triggered:
-        context_key = t['metric_name']
+        context_key = f"{t.get('rule_id') or ''}:{t['metric_name']}" if t.get('rule_id') else t['metric_name']
         alert = create_alert_with_dedup(
             monitoring_id=monitoring_id,
             deployment_id=deployment_id,
             model_id=model_id,
-            alert_type=report_type,
+            alert_type=normalized_type,
             alert_subtype=t['name'],
             severity=t['severity'],
             title=f"{t['severity']}: {t['name']}",
@@ -170,11 +175,12 @@ def process_report_alerts(monitoring_id: str, deployment_id: str, model_id: str,
         )
         dispatch_alert(alert, alert_config)
         created_alerts.append(alert)
-        
+
     if created_alerts:
         report['alert_triggered'] = True
         report['alert_id'] = created_alerts[0].get('alert_id')
-        
+        report['alert_ids'] = [a.get('alert_id') for a in created_alerts]
+
     return created_alerts
 
 def resolve_alert(monitoring_id: str, alert_id: str, resolved_by: str, resolution_note: str) -> dict:

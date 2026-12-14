@@ -11,11 +11,12 @@
  * - App.tsx uses this flag to decide whether to show the ProjectGatekeeper
  *   or the studio pages.
  */
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { Dataset } from '../types/dataset';
 import type { JobEntity } from '../types/job';
-import { apiClient, ApiError } from '../services/apiClient';
+import { apiClient } from '../services/apiClient';
+import { isNotFoundError } from '../utils/errorUtils';
 
 const STORAGE_KEY = 'ml_playground_project_state_v3';
 
@@ -141,7 +142,8 @@ function loadPersistedState(): Partial<ProjectState> {
 
 /* ── Provider ─────────────────────────────────────────────────────────── */
 export function ProjectProvider({ children }: { children: ReactNode }) {
-  const initial = loadPersistedState();
+  const initial = useMemo(() => loadPersistedState(), []);
+  const loadRequestIdRef = useRef(0);
 
   // Only restore files if dataset was also persisted — prevents phantom state
   // where files exist but no dataset was loaded (gatekeeper should show).
@@ -172,7 +174,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   const [selectedTarget,    setSelectedTargetState] = useState<string | null>(initial.selectedTarget ?? null);
   const [trainingConfig,    setTrainingConfig]    = useState<ActiveTrainingConfiguration | null>(initial.trainingConfig ?? null);
   const [inferredTaskType,  setInferredTaskType]  = useState<'classification' | 'regression' | null>(
-    (initial as any).inferredTaskType ?? null,
+    initial.inferredTaskType ?? null,
   );
   const [activeJob,         setActiveJobState]    = useState<JobEntity | null>(initial.activeJob ?? null);
   const [fileJobs,          setFileJobs]          = useState<Record<string, JobEntity>>(initial.fileJobs ?? {});
@@ -182,11 +184,11 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   const [openTabs, setOpenTabs]                   = useState<string[]>(initialTabs);
   // Tracks which files have user edits (blocks silent regeneration)
   const [modifiedFiles, setModifiedFiles]         = useState<string[]>(
-    Array.isArray((initial as any).modifiedFiles) ? (initial as any).modifiedFiles : [],
+    Array.isArray(initial.modifiedFiles) ? initial.modifiedFiles : [],
   );
   // Tracks which files are purely generated (safe to regenerate without warning)
   const [generatedFiles, setGeneratedFiles]       = useState<string[]>(
-    Array.isArray((initial as any).generatedFiles) ? (initial as any).generatedFiles : [],
+    Array.isArray(initial.generatedFiles) ? initial.generatedFiles : [],
   );
 
   const [staleDatasetWarning, setStaleDatasetWarning] = useState<string | null>(null);
@@ -200,21 +202,19 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   );
   const [isValidatingDataset, setIsValidatingDataset] = useState<boolean>(needsInitialValidation);
 
+  const initialDatasetIdRef = useRef(initial.dataset?.datasetId);
+
   // Auto-heal: verify persisted dataset still exists on backend; if server 404s, clear ghost state
   useEffect(() => {
-    if (initial.dataset?.datasetId) {
-      const dsId = initial.dataset.datasetId;
+    const dsId = initialDatasetIdRef.current;
+    if (dsId) {
       if (dsId.includes('-') && !dsId.startsWith('client-') && !dsId.startsWith('ds-')) {
         apiClient.get(`/datasets/${dsId}`)
           .then(() => {
             setIsValidatingDataset(false);
           })
-          .catch((err: any) => {
-            const isNotFound =
-              err?.status === 404 ||
-              (err instanceof ApiError && err.status === 404) ||
-              (err?.message && (err.message.includes('404') || err.message.toLowerCase().includes('not found')));
-            if (isNotFound) {
+          .catch((err: unknown) => {
+            if (isNotFoundError(err)) {
               console.warn(`Persisted dataset ${dsId} no longer exists on backend server. Auto-clearing stale state.`);
               setDataset(null);
               setTrainingConfig(null);
@@ -229,15 +229,13 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
               );
               try {
                 localStorage.removeItem(STORAGE_KEY);
-              } catch {}
+              } catch {
+                /* ignore storage clear error */
+              }
             }
             setIsValidatingDataset(false);
           });
-      } else {
-        setIsValidatingDataset(false);
       }
-    } else {
-      setIsValidatingDataset(false);
     }
   }, []);
 
@@ -312,23 +310,27 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
       delete next[fileName];
       return next;
     });
-    setOpenTabs((prev) => {
-      const nextTabs = prev.filter((t) => t !== fileName);
-      if (activeExperimentFile === fileName && nextTabs.length > 0) {
-        const idx = prev.indexOf(fileName);
-        const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)];
-        if (fallback) setActiveExperimentFile(fallback);
-      }
-      return nextTabs;
-    });
-  }, [activeExperimentFile]);
+    const nextTabs = openTabs.filter((t) => t !== fileName);
+    setOpenTabs(nextTabs);
+    if (activeExperimentFile === fileName && nextTabs.length > 0) {
+      const idx = openTabs.indexOf(fileName);
+      const fallback = nextTabs[Math.min(idx, nextTabs.length - 1)];
+      if (fallback) setActiveExperimentFile(fallback);
+    }
+  }, [activeExperimentFile, openTabs]);
 
-  // Persist state updates to localStorage (debounced to avoid blocking UI during fast slider changes)
+  // Persist lightweight state updates to localStorage (omit bulky raw rows to avoid 5MB quota exhaustion)
   useEffect(() => {
     const timer = setTimeout(() => {
       try {
+        const persistedDataset = dataset
+          ? {
+              ...dataset,
+              rows: dataset.rows && dataset.rows.length > 200 ? dataset.rows.slice(0, 100) : dataset.rows,
+            }
+          : null;
         const stateToPersist = {
-          dataset,
+          dataset: persistedDataset,
           selectedFeatures,
           selectedTarget,
           trainingConfig,
@@ -378,7 +380,9 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
 
     // Auto-select initial target and features so Code Studio and Pipeline Builder
     // are immediately functional without presenting an empty-state blocker.
-    const rawCols = (d.columns || []).map((c: any) => (typeof c === 'string' ? c : c?.name)).filter(Boolean);
+    const rawCols = (d.columns || [])
+      .map((c: string | { name?: string }) => (typeof c === 'string' ? c : c?.name))
+      .filter((col): col is string => Boolean(col));
     let autoTarget: string | null = null;
     let autoFeatures: string[] = [];
 
@@ -409,7 +413,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     setActiveExperimentFile(safeName);
     setModifiedFiles([]);
     setGeneratedFiles([]);
-  }, []);
+  }, [setSelectedTarget]);
 
   const loadDataset = useCallback((d: Dataset) => {
     setStaleDatasetWarning(null);
@@ -423,10 +427,12 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
       setGeneratedFiles([]);
     };
 
+    const requestId = ++loadRequestIdRef.current;
     if (isBackend) {
       setIsValidatingDataset(true);
       apiClient.get(`/datasets/${dsId}`)
         .then(() => {
+          if (loadRequestIdRef.current !== requestId) return;
           setDataset(d);
           setSelectedFeatures([]);
           setSelectedTarget(null);
@@ -436,12 +442,9 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
           setLifecycleStage('dataset');
           resetStudioFiles();
         })
-        .catch((err: any) => {
-          const isNotFound =
-            err?.status === 404 ||
-            (err instanceof ApiError && err.status === 404) ||
-            (err?.message && (err.message.includes('404') || err.message.toLowerCase().includes('not found')));
-          if (isNotFound) {
+        .catch((err: unknown) => {
+          if (loadRequestIdRef.current !== requestId) return;
+          if (isNotFoundError(err)) {
             setDataset(null);
             setSelectedFeatures([]);
             setSelectedTarget(null);
@@ -451,18 +454,13 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
             setLifecycleStage('dataset');
             setStaleDatasetWarning('Selected dataset is not available on the server. Please re-upload.');
           } else {
-            setDataset(d);
-            setSelectedFeatures([]);
-            setSelectedTarget(null);
-            setTrainingConfig(null);
-            setInferredTaskType(null);
-            setActiveJob(null);
-            setLifecycleStage('dataset');
-            resetStudioFiles();
+            setStaleDatasetWarning('Could not reach server to verify dataset availability.');
           }
         })
         .finally(() => {
-          setIsValidatingDataset(false);
+          if (loadRequestIdRef.current === requestId) {
+            setIsValidatingDataset(false);
+          }
         });
     } else {
       setDataset(d);
@@ -497,7 +495,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     } catch {
       /* ignore */
     }
-  }, []);
+  }, [setSelectedTarget]);
 
   // Derived flag: true only when not validating AND both dataset AND a named experiment file are present.
   const isProjectInitialized = Boolean(

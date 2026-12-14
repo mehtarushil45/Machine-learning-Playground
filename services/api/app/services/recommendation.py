@@ -6,7 +6,6 @@ and produces deterministic, explainable, and reproducible ML recommendations.
 No LLM calls. No randomness. Pure, deterministic recommendation algorithms.
 """
 
-from app.ml.problem_detector import ProblemType
 from app.schemas.dataset import (
     ColumnProfile,
     DatasetHealthResponse,
@@ -27,7 +26,7 @@ def _infer_column_task_from_profile(col: ColumnProfile) -> tuple[str, str]:
     - Low-cardinality discrete integers (<= 20) -> Classification
     """
     if col.type == "boolean":
-        return "Classification", f"Boolean target with binary classes"
+        return "Classification", "Boolean target with binary classes"
 
     if col.type in ("categorical", "text"):
         return "Classification", f"Discrete categorical target with {col.unique} unique category values"

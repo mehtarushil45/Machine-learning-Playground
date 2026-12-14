@@ -16,7 +16,7 @@ export interface ModelMetrics {
   r2_score?: number | null;
   rmse?: number | null;
   mae?: number | null;
-  [key: string]: any;
+  [key: string]: number | null | undefined;
 }
 
 export interface ModelLineageDataset {
@@ -33,7 +33,7 @@ export interface ModelLineage {
   dataset_provenance?: ModelLineageDataset;
   job_id?: string;
   experiment_id?: string;
-  hyperparameters?: Record<string, any>;
+  hyperparameters?: Record<string, unknown>;
   feature_columns?: string[];
   metrics?: ModelMetrics;
   created_at?: string;
@@ -55,7 +55,7 @@ export interface RegisteredModel {
   description?: string;
   tags?: string[];
   metrics?: ModelMetrics;
-  metrics_summary?: Record<string, any>;
+  metrics_summary?: ModelMetrics;
   accuracy?: number | null;
   f1?: number | null;
   auc?: number | null;
@@ -150,20 +150,20 @@ export const ModelRegistryService = {
     familyKey: string,
     targetModelId: string,
     reason = 'Manual rollback from console'
-  ): Promise<any> => {
-    return apiClient.request<any>(`/models/families/${encodeURIComponent(familyKey)}/rollback`, {
+  ): Promise<RegisteredModel> => {
+    return apiClient.request<RegisteredModel>(`/models/families/${encodeURIComponent(familyKey)}/rollback`, {
       method: 'POST',
       body: JSON.stringify({ target_model_id: targetModelId, reason }),
     });
   },
 
   /** Get champion model details for a family. */
-  getFamilyChampion: async (familyKey: string): Promise<any> => {
-    return apiClient.request<any>(`/models/families/${encodeURIComponent(familyKey)}/champion`);
+  getFamilyChampion: async (familyKey: string): Promise<RegisteredModel> => {
+    return apiClient.request<RegisteredModel>(`/models/families/${encodeURIComponent(familyKey)}/champion`);
   },
 
   /** Get challenger models for a family. */
-  getFamilyChallengers: async (familyKey: string): Promise<any> => {
-    return apiClient.request<any>(`/models/families/${encodeURIComponent(familyKey)}/challengers`);
+  getFamilyChallengers: async (familyKey: string): Promise<RegisteredModel[]> => {
+    return apiClient.request<RegisteredModel[]>(`/models/families/${encodeURIComponent(familyKey)}/challengers`);
   },
 };

@@ -17,104 +17,68 @@
  */
 
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useRef,
   useState,
   type ReactNode,
 } from 'react'
-import { getInMemoryAccessToken, setInMemoryAccessToken } from '../services/apiClient'
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-export interface AuthUser {
-  id: string
-  email: string
-  full_name: string | null
-  role: string
-  organisation_id?: string
-  is_active?: boolean
-  is_verified?: boolean
-}
-
-export interface LoginCredentials {
-  username: string // FastAPI OAuth2PasswordRequestForm uses "username"
-  password: string
-  rememberMe?: boolean
-}
-
-export interface AuthContextValue {
-  /** The authenticated user, or null when logged out / loading. */
-  user: AuthUser | null
-  /** True while the initial session check is in-flight. */
-  isLoading: boolean
-  /** True when a user is authenticated. */
-  isAuthenticated: boolean
-  /** Login with email + password. Throws on failure. */
-  login: (credentials: LoginCredentials, rememberMe?: boolean) => Promise<void>
-  /** Login or register with OAuth provider (Google or Microsoft). Throws on failure. */
-  loginWithOAuth: (
-    provider: 'google' | 'microsoft',
-    data: { email: string; full_name?: string; id_token?: string }
-  ) => Promise<void>
-  /** Request password reset email. Returns success message. */
-  forgotPassword: (email: string) => Promise<string>
-  /** Reset password using token. Returns success message. */
-  resetPassword: (token: string, newPassword: string) => Promise<string>
-  /** Resend email verification link. Returns success message. */
-  resendVerification: (email: string) => Promise<string>
-  /** Logout — clears cookies server-side and resets in-memory state. */
-  logout: () => Promise<void>
-  /** Logout from ALL devices — bulk session revocation. */
-  logoutAll: () => Promise<void>
-  /** Manually refresh the auth state (e.g. after profile update). */
-  refreshUser: () => Promise<void>
-}
-
-// ---------------------------------------------------------------------------
-// Context
-// ---------------------------------------------------------------------------
-
-export const AuthContext = createContext<AuthContextValue | null>(null)
+import { getInMemoryAccessToken, resolveApiBase, setInMemoryAccessToken } from '../services/apiClient'
+import { queryClient } from './queryClient'
+import {
+  AuthContext,
+  type AuthUser,
+  type LoginCredentials,
+} from './authContextStore'
 
 // ---------------------------------------------------------------------------
 // API helpers (cookie-aware with in-memory token)
 // ---------------------------------------------------------------------------
 
-export const resolveApiBase = (): string => {
-  const envUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim()
-  if (envUrl) {
-    // Prevent IPv6 WSL / Docker relay connection hangs on Windows by stripping localhost:8000
-    if (typeof window !== 'undefined' && envUrl.includes('localhost:8000')) {
-      return envUrl.replace(/https?:\/\/localhost:8000/i, '') || '/api/v1'
-    }
-    return envUrl.endsWith('/') ? envUrl.slice(0, -1) : envUrl
-  }
-  return '/api/v1'
-}
-
 const API_BASE = resolveApiBase()
 
 async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = 15000): Promise<Response> {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let didTimeout = false
+  const timer = setTimeout(() => {
+    didTimeout = true
+    controller.abort()
+  }, timeoutMs)
+
+  const callerSignal = init.signal
+  const onCallerAbort = () => controller.abort()
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      clearTimeout(timer)
+      controller.abort()
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+  }
+
   try {
     const res = await fetch(url, {
       ...init,
-      signal: init.signal || controller.signal,
+      signal: controller.signal,
     })
     return res
-  } catch (err: any) {
-    if (err?.name === 'AbortError') {
-      throw new Error(`Authentication server connection timed out after ${timeoutMs / 1000}s. Please verify the backend service is running.`)
+  } catch (err: unknown) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      if (didTimeout) {
+        const timeoutErr = new Error(
+          `Authentication server connection timed out after ${timeoutMs / 1000}s. Please verify the backend service is running.`
+        )
+        ;(timeoutErr as Error & { cause?: unknown }).cause = err
+        throw timeoutErr
+      }
+      throw err
     }
     throw err
   } finally {
     clearTimeout(timer)
+    if (callerSignal) {
+      callerSignal.removeEventListener('abort', onCallerAbort)
+    }
   }
 }
 
@@ -214,10 +178,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     })
 
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}))
-      const error = new Error(err.detail ?? `Login failed (${res.status})`)
-      ;(error as any).status = res.status
-      ;(error as any).headers = res.headers
+      const err = (await res.json().catch(() => ({}))) as { detail?: string }
+      const error: Error & { status?: number; headers?: Headers } = new Error(
+        err.detail ?? `Login failed (${res.status})`
+      )
+      error.status = res.status
+      error.headers = res.headers
       throw error
     }
 
@@ -226,20 +192,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setInMemoryAccessToken(data.access_token)
     }
 
-    // Fetch updated profile after login
+    // Fetch updated profile after login (fail closed if profile cannot be verified)
     const profileRes = await authFetch('/auth/me').catch(() => null)
     if (profileRes && profileRes.ok) {
       setUser(await profileRes.json())
+    } else if (data.user) {
+      setUser(data.user)
     } else {
-      // Fallback: If login succeeded with tokens, construct user profile
-      setUser({
-        id: 'user-' + Date.now(),
-        email: credentials.username,
-        full_name: credentials.username.split('@')[0],
-        role: 'member',
-        is_active: true,
-        is_verified: true,
-      })
+      setInMemoryAccessToken(null)
+      setUser(null)
+      throw new Error('Signed in, but could not verify user profile. Please try again.')
     }
   }, [])
 
@@ -275,19 +237,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setInMemoryAccessToken(resData.access_token)
       }
 
-      // Fetch updated profile
+      // Fetch updated profile (fail closed if profile cannot be verified)
       const profileRes = await authFetch('/auth/me').catch(() => null)
       if (profileRes && profileRes.ok) {
         setUser(await profileRes.json())
+      } else if (resData.user) {
+        setUser(resData.user)
       } else {
-        setUser({
-          id: 'user-' + Date.now(),
-          email: data.email,
-          full_name: data.full_name || data.email.split('@')[0],
-          role: 'member',
-          is_active: true,
-          is_verified: true,
-        })
+        setInMemoryAccessToken(null)
+        setUser(null)
+        throw new Error(`Signed in with ${provider}, but could not load user profile.`)
       }
     },
     []
@@ -359,6 +318,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       setInMemoryAccessToken(null)
       setUser(null)
+      queryClient.clear()
     }
   }, [])
 
@@ -371,6 +331,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       setInMemoryAccessToken(null)
       setUser(null)
+      queryClient.clear()
     }
   }, [])
 
@@ -403,23 +364,5 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       {children}
     </AuthContext.Provider>
   )
-}
-
-// ---------------------------------------------------------------------------
-// Hooks
-// ---------------------------------------------------------------------------
-
-// eslint-disable-next-line react-refresh/only-export-components
-export function useAuthContext(): AuthContextValue {
-  const ctx = useContext(AuthContext)
-  if (!ctx) {
-    throw new Error('useAuthContext must be used inside <AuthProvider>')
-  }
-  return ctx
-}
-
-// eslint-disable-next-line react-refresh/only-export-components
-export function useAuth(): AuthContextValue {
-  return useAuthContext()
 }
 

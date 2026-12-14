@@ -54,32 +54,35 @@ async def _check_database_ping(db: AsyncSession | None) -> ReadinessDependencySt
 async def _check_redis_ping() -> ReadinessDependencyStatus:
     """Perform Redis connectivity check via PING command."""
     start_time = time.perf_counter()
+    client = None
     try:
         import redis.asyncio as aioredis
         client = aioredis.from_url(
             settings.redis_url, socket_connect_timeout=2.0, socket_timeout=2.0
         )
         pong = await asyncio.wait_for(client.ping(), timeout=2.0)
-        await client.aclose()
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
         if pong:
             return ReadinessDependencyStatus(status="ok", latency_ms=latency_ms)
         return ReadinessDependencyStatus(status="unhealthy", error="Redis ping returned False")
     except Exception as exc:
         return ReadinessDependencyStatus(status="unhealthy", error=str(exc))
+    finally:
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
 
 
-async def _check_disk_space() -> ReadinessDependencyStatus:
-    """Perform disk space availability check on upload directory storage mount."""
+def _probe_disk_space_sync(upload_dir: str) -> ReadinessDependencyStatus:
     start_time = time.perf_counter()
-    upload_dir = settings.upload_dir
     try:
         os.makedirs(upload_dir, exist_ok=True)
         total, used, free = shutil.disk_usage(upload_dir)
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
         free_mb = round(free / (1024 * 1024), 2)
 
-        # Enforce minimum 100 MB free space threshold
         min_free_bytes = 100 * 1024 * 1024
         if free >= min_free_bytes:
             return ReadinessDependencyStatus(
@@ -100,10 +103,13 @@ async def _check_disk_space() -> ReadinessDependencyStatus:
         )
 
 
-async def _check_storage_write() -> ReadinessDependencyStatus:
-    """Perform upload directory write/read/delete verification test."""
+async def _check_disk_space() -> ReadinessDependencyStatus:
+    """Perform disk space availability check on upload directory storage mount."""
+    return await asyncio.to_thread(_probe_disk_space_sync, settings.upload_dir)
+
+
+def _probe_storage_write_sync(upload_dir: str) -> ReadinessDependencyStatus:
     start_time = time.perf_counter()
-    upload_dir = settings.upload_dir
     test_filepath = None
     try:
         os.makedirs(upload_dir, exist_ok=True)
@@ -142,6 +148,11 @@ async def _check_storage_write() -> ReadinessDependencyStatus:
         )
 
 
+async def _check_storage_write() -> ReadinessDependencyStatus:
+    """Perform upload directory write/read/delete verification test."""
+    return await asyncio.to_thread(_probe_storage_write_sync, settings.upload_dir)
+
+
 @router.get("/health", response_model=HealthResponse, summary="Liveness probe")
 async def health() -> HealthResponse:
     """Returns ``{"status": "ok"}`` as long as the API process is running."""
@@ -159,7 +170,7 @@ async def readiness_check(
 ) -> ReadinessResponse:
     """Readiness probe checking PostgreSQL connectivity (SELECT 1), Redis ping, disk space, and storage write.
 
-    - **PostgreSQL**: `SELECT 1` query execution with 100ms timeout.
+    - **PostgreSQL**: `SELECT 1` query execution with 2.0s timeout.
     - **Redis**: PING command to configured Redis URL.
     - **Disk Space**: Disk free space check (minimum 100MB threshold).
     - **Storage**: Directory write, read, and delete test in `settings.upload_dir`.

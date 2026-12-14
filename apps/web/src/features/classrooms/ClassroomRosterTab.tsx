@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { getInMemoryAccessToken } from '../../services/apiClient';
 import {
   Search,
   Download,
@@ -17,6 +18,7 @@ import {
   type RosterMemberItem,
   type RosterPaginationResponse,
 } from '../../services/api';
+import { extractErrorMessage } from '../../utils/errorUtils';
 import { ParticipantInspectionModal } from './ParticipantInspectionModal';
 
 interface ClassroomRosterTabProps {
@@ -61,11 +63,13 @@ export const ClassroomRosterTab: React.FC<ClassroomRosterTabProps> = ({
   // Modals
   const [inspectUserId, setInspectUserId] = useState<string | null>(null);
 
-  const fetchRoster = async () => {
+  const isInitialSearchRef = useRef(true);
+
+  const fetchRoster = useCallback(async (overridePage?: number) => {
     setIsLoading(true);
     try {
       const res = await ClassroomService.getRosterPaginated(classroom.id, {
-        page,
+        page: overridePage ?? page,
         page_size: 25,
         search: search.trim() || undefined,
         division: division || undefined,
@@ -73,25 +77,61 @@ export const ClassroomRosterTab: React.FC<ClassroomRosterTabProps> = ({
         status: status || undefined,
       });
       setData(res);
-    } catch (err: any) {
-      onShowToast?.('Roster Error', err.message || 'Failed to load roster.', 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Roster Error', extractErrorMessage(err, 'Failed to load roster.'), 'error');
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [classroom.id, page, search, division, batch, status, onShowToast]);
 
   useEffect(() => {
-    fetchRoster();
-  }, [classroom.id, page, division, batch, status]);
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) void fetchRoster();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [classroom.id, page, division, batch, status]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Debounced search
+  // Debounced search (skip initial mount to avoid double-fetching)
   useEffect(() => {
+    if (isInitialSearchRef.current) {
+      isInitialSearchRef.current = false;
+      return;
+    }
     const handler = setTimeout(() => {
       setPage(1);
-      fetchRoster();
+      fetchRoster(1);
     }, 350);
     return () => clearTimeout(handler);
-  }, [search]);
+  }, [search]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleExportCsv = async () => {
+    try {
+      const url = ClassroomService.getRosterExportCsvUrl(classroom.id);
+      const token = getInMemoryAccessToken();
+      const res = await fetch(url, {
+        credentials: 'include',
+        headers: {
+          'X-ML-Auth': '1',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      if (!res.ok) throw new Error(`Export failed (${res.status})`);
+      const blob = await res.blob();
+      const objUrl = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = `classroom_${classroom.id}_roster.csv`;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(objUrl);
+      document.body.removeChild(a);
+    } catch (err: unknown) {
+      onShowToast?.('Export Failed', extractErrorMessage(err, 'Could not export roster CSV.'), 'error');
+    }
+  };
 
   // Toggle Join Code (Pause / Open)
   const handleToggleCode = async () => {
@@ -106,8 +146,8 @@ export const ClassroomRosterTab: React.FC<ClassroomRosterTabProps> = ({
         'info'
       );
       onRefreshClassroom?.();
-    } catch (err: any) {
-      onShowToast?.('Action Failed', err.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Action Failed', extractErrorMessage(err), 'error');
     } finally {
       setIsTogglingCode(false);
     }
@@ -119,8 +159,8 @@ export const ClassroomRosterTab: React.FC<ClassroomRosterTabProps> = ({
       await ClassroomService.setMemberApproval(classroom.id, userId, approve);
       onShowToast?.('Updated', approve ? 'Student approved.' : 'Join request declined.', 'success');
       fetchRoster();
-    } catch (err: any) {
-      onShowToast?.('Action Failed', err.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Action Failed', extractErrorMessage(err), 'error');
     }
   };
 
@@ -135,8 +175,8 @@ export const ClassroomRosterTab: React.FC<ClassroomRosterTabProps> = ({
       await ClassroomService.grantTimeExtension(classroom.id, member.user_id, mins);
       onShowToast?.('Extension Granted', `Added ${mins} minutes for ${member.full_name}.`, 'success');
       fetchRoster();
-    } catch (err: any) {
-      onShowToast?.('Extension Failed', err.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Extension Failed', extractErrorMessage(err), 'error');
     }
   };
 
@@ -149,8 +189,8 @@ export const ClassroomRosterTab: React.FC<ClassroomRosterTabProps> = ({
       await ClassroomService.reopenSubmission(classroom.id, member.user_id, true);
       onShowToast?.('Submission Reopened', `Exam unlocked for ${member.full_name}.`, 'success');
       fetchRoster();
-    } catch (err: any) {
-      onShowToast?.('Reopen Failed', err.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Reopen Failed', extractErrorMessage(err), 'error');
     }
   };
 
@@ -163,8 +203,8 @@ export const ClassroomRosterTab: React.FC<ClassroomRosterTabProps> = ({
       await ClassroomService.removeMember(classroom.id, member.user_id);
       onShowToast?.('Member Removed', `${member.full_name} has been removed.`, 'info');
       fetchRoster();
-    } catch (err: any) {
-      onShowToast?.('Removal Failed', err.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Removal Failed', extractErrorMessage(err), 'error');
     }
   };
 
@@ -228,14 +268,14 @@ export const ClassroomRosterTab: React.FC<ClassroomRosterTabProps> = ({
             <span>{codeActive ? 'Pause Code' : 'Resume Code'}</span>
           </button>
 
-          <a
-            href={ClassroomService.getRosterExportCsvUrl(classroom.id)}
-            download
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1C1534] hover:bg-[#241B42] text-xs font-bold text-[#00F5A0] border border-[#00F5A0]/40 transition-all shadow"
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#1C1534] hover:bg-[#241B42] text-xs font-bold text-[#00F5A0] border border-[#00F5A0]/40 transition-all shadow cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" />
             <span>Export CSV</span>
-          </a>
+          </button>
         </div>
       </div>
 
@@ -259,7 +299,10 @@ export const ClassroomRosterTab: React.FC<ClassroomRosterTabProps> = ({
             type="text"
             placeholder="Division (e.g. A)"
             value={division}
-            onChange={(e) => setDivision(e.target.value.toUpperCase())}
+            onChange={(e) => {
+              setPage(1);
+              setDivision(e.target.value.toUpperCase());
+            }}
             className="w-24 px-2.5 py-2 rounded-xl bg-[#0F0B1E] border border-[rgba(107,92,166,0.3)] text-[#F5F1EC] font-semibold text-center uppercase"
           />
 
@@ -267,13 +310,19 @@ export const ClassroomRosterTab: React.FC<ClassroomRosterTabProps> = ({
             type="text"
             placeholder="Batch (e.g. B1)"
             value={batch}
-            onChange={(e) => setBatch(e.target.value.toUpperCase())}
+            onChange={(e) => {
+              setPage(1);
+              setBatch(e.target.value.toUpperCase());
+            }}
             className="w-24 px-2.5 py-2 rounded-xl bg-[#0F0B1E] border border-[rgba(107,92,166,0.3)] text-[#F5F1EC] font-semibold text-center uppercase"
           />
 
           <select
             value={status}
-            onChange={(e) => setStatus(e.target.value)}
+            onChange={(e) => {
+              setPage(1);
+              setStatus(e.target.value);
+            }}
             className="px-3 py-2 rounded-xl bg-[#0F0B1E] border border-[rgba(107,92,166,0.3)] text-[#F5F1EC] font-semibold"
           >
             <option value="">All Statuses</option>
@@ -288,6 +337,7 @@ export const ClassroomRosterTab: React.FC<ClassroomRosterTabProps> = ({
 
           <button
             onClick={() => {
+              setPage(1);
               setSearch('');
               setDivision('');
               setBatch('');

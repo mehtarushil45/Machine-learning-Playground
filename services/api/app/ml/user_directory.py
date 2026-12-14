@@ -10,7 +10,6 @@ the existing auth router. Suspension/restore are admin-only operations.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import select

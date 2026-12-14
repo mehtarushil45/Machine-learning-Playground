@@ -34,7 +34,7 @@ import numpy as np
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse
-from sqlalchemy import select, func, and_, or_, desc, asc
+from sqlalchemy import select, func, or_, desc, asc
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -59,7 +59,7 @@ from app.models.classroom import (
     Submission,
     SubmissionStatus,
 )
-from app.models.user import User, UserRole
+from app.models.user import User
 from app.services.classroom_code_service import (
     generate_join_code,
     normalize_join_code,
@@ -74,7 +74,6 @@ from app.schemas.classroom import (
     ClassroomCreate,
     ClassroomCreateEnhanced,
     ClassroomInviteRequest,
-    ClassroomMemberAdd,
     ClassroomResponse,
     ClassroomRosterMember,
     ClassroomSummary,
@@ -85,7 +84,6 @@ from app.schemas.classroom import (
     ExamLobbyResponse,
     ExamViolationReport,
     ExamViolationResponse,
-    FeedbackCreate,
     JoinClassroomRequest,
     JoinClassroomResponse,
     JoinPreviewResponse,
@@ -109,9 +107,7 @@ from app.schemas.classroom import (
     SaveMemberDetailsRequest,
     StudentDraftRequest,
     StudentDraftResponse,
-    SubmissionCreate,
     SubmissionDashboardItem,
-    SubmissionResponse,
     TimeExtensionRequest,
 )
 
@@ -443,13 +439,6 @@ def tailor_exam_for_dataset(exam_id: str, dataset_id: str) -> Optional[Dict[str,
     base_name = schema_info["filename"]
     is_regression = (problem_type == "regression")
 
-    starter = build_exam_starter_code(
-        dataset_name=base_name,
-        target_col=target_col,
-        feature_cols=feature_cols,
-        problem_type=problem_type,
-    )
-
     rubric = {
         "min_r2": 0.70,
         "max_latency_ms": 100.0,
@@ -598,7 +587,7 @@ def _get_hidden_test_cases(exam_id: str, dataset_id: Optional[str] = None) -> Li
                 inputs: Dict[str, Any] = {}
                 for f in feature_cols:
                     val = row[f]
-                    if pd.isna(val):
+                    if bool(pd.isna(cast(Any, val))):
                         inputs[f] = None
                     elif isinstance(val, (np.integer, int)):
                         inputs[f] = int(val)
@@ -608,7 +597,7 @@ def _get_hidden_test_cases(exam_id: str, dataset_id: Optional[str] = None) -> Li
                         inputs[f] = str(val)
 
                 gt_raw = row[target_col]
-                if pd.isna(gt_raw):
+                if bool(pd.isna(cast(Any, gt_raw))):
                     gt: Any = 0
                 elif isinstance(gt_raw, (np.integer, int)):
                     gt = int(gt_raw)
@@ -673,26 +662,30 @@ async def _resolve_exam(exam_id: str, db: AsyncSession) -> Optional[Dict[str, An
     return None
 
 
+def _parse_utc_datetime(value: Any) -> Optional[datetime]:
+    """Parse an ISO timestamp string or datetime into a UTC-aware datetime."""
+    if not value:
+        return None
+    if isinstance(value, str):
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except Exception:
+            return None
+    elif isinstance(value, datetime):
+        dt = value
+    else:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
 def _check_exam_deadline(exam: Dict[str, Any], session_data: Optional[Dict[str, Any]] = None):
     """Server-side deadline enforcement against UTC server clock (B2)."""
-    # Active in-progress student session is permitted to iterate and deploy
-    if session_data and session_data.get("status") != "SUBMITTED":
-        return
-
-    close_time = exam.get("close_time") or exam.get("end_date")
-    if close_time:
-        now = datetime.now(timezone.utc)
-        if isinstance(close_time, str):
-            try:
-                close_time = datetime.fromisoformat(close_time.replace("Z", "+00:00"))
-            except Exception:
-                close_time = None
-        # Allow grace period for classroom testing / development environments
-        if close_time and (now - close_time).total_seconds() > 3600 * 24 * 30:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Exam window is closed. Late modifications and submissions are rejected by server clock.",
-            )
+    close_dt = _parse_utc_datetime(exam.get("close_time") or exam.get("end_date"))
+    if close_dt is not None and datetime.now(timezone.utc) > close_dt:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Exam window is closed. Late modifications and submissions are rejected by server clock.",
+        )
 
 
 def _check_starter_code_protection(exam: Dict[str, Any], submitted_code: str):
@@ -706,7 +699,7 @@ def _check_starter_code_protection(exam: Dict[str, Any], submitted_code: str):
     for idx, region in enumerate(protected_regions, start=1):
         region_clean = "\n".join(line.strip() for line in region.splitlines() if line.strip())
         if region_clean not in normalized_sub:
-            meaningful_lines = [l.strip() for l in region.splitlines() if l.strip() and not l.strip().startswith("#")]
+            meaningful_lines = [line.strip() for line in region.splitlines() if line.strip() and not line.strip().startswith("#")]
             missing_any = any(ml not in normalized_sub for ml in meaningful_lines)
             if missing_any and exam.get("enforce_strict_regions"):
                 raise HTTPException(
@@ -787,20 +780,8 @@ async def list_lab_exams(
             continue
         if dataset_id and item.get("dataset_id") != dataset_id and item.get("dataset_name") != dataset_id:
             continue
-        close_t = item.get("close_time")
-        is_closed = False
-        if close_t:
-            if isinstance(close_t, str):
-                try:
-                    close_dt = datetime.fromisoformat(close_t.replace("Z", "+00:00"))
-                except Exception:
-                    close_dt = None
-            elif isinstance(close_t, datetime):
-                close_dt = close_t
-            else:
-                close_dt = None
-            if close_dt and now > close_dt:
-                is_closed = True
+        close_dt = _parse_utc_datetime(item.get("close_time"))
+        is_closed = bool(close_dt and now > close_dt)
         results.append(LabExamInfo.model_validate({**item, "is_closed": is_closed}))
     return results
 
@@ -813,32 +794,34 @@ async def get_lab_exam(
     db: AsyncSession = Depends(get_db),
 ) -> LabExamInfo:
     """Retrieve full lab exam problem specification, constraints, and rubric."""
-    if dataset_id:
-        tailor_exam_for_dataset(exam_id, dataset_id)
-
     exam = await _resolve_exam(exam_id, db)
+
+    if exam:
+        _assert_exam_org_access(exam, current_user)
+        if dataset_id and exam.get("dataset_id") != dataset_id and exam.get("dataset_name") != dataset_id:
+            schema_info = get_dataset_features_and_target(dataset_id)
+            if schema_info:
+                exam = {
+                    **exam,
+                    "dataset_id": dataset_id,
+                    "dataset_name": schema_info["filename"],
+                    "target_column": schema_info["target_column"],
+                    "feature_columns": schema_info["feature_columns"],
+                    "problem_type": schema_info["problem_type"],
+                }
+    elif dataset_id:
+        exam = tailor_exam_for_dataset(exam_id, dataset_id)
+        if exam:
+            _assert_exam_org_access(exam, current_user)
 
     if not exam:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Lab exam '{exam_id}' not found.",
         )
-    _assert_exam_org_access(exam, current_user)
     now = datetime.now(timezone.utc)
-    close_t = exam.get("close_time")
-    is_closed = False
-    if close_t:
-        if isinstance(close_t, str):
-            try:
-                close_dt = datetime.fromisoformat(close_t.replace("Z", "+00:00"))
-            except Exception:
-                close_dt = None
-        elif isinstance(close_t, datetime):
-            close_dt = close_t
-        else:
-            close_dt = None
-        if close_dt and now > close_dt:
-            is_closed = True
+    close_dt = _parse_utc_datetime(exam.get("close_time"))
+    is_closed = bool(close_dt and now > close_dt)
     return LabExamInfo.model_validate({**exam, "is_closed": is_closed})
 
 
@@ -867,8 +850,11 @@ async def get_lab_session(
 
         if current_user:
             try:
+                clean_asgn_id = exam_id.replace("exam-", "").strip()
+                asgn_uuid = UUID(clean_asgn_id)
                 stmt = select(Submission).where(
-                    Submission.learner_id == current_user.id
+                    Submission.learner_id == current_user.id,
+                    Submission.assignment_id == asgn_uuid,
                 ).order_by(Submission.created_at.desc()).limit(1)
                 res = await db.execute(stmt)
                 db_sub = res.scalar_one_or_none()
@@ -881,8 +867,8 @@ async def get_lab_session(
                         is_locked = True
                         sub_at = db_sub.submitted_at.isoformat() if db_sub.submitted_at else None
                         receipt = db_sub.metrics_summary
-            except Exception as exc:
-                logger.debug("DB session lookup error: %s", exc)
+            except (ValueError, Exception) as exc:
+                logger.debug("DB session lookup skipped/failed: %s", exc)
 
         state = {
             "exam_id": exam_id,
@@ -1403,9 +1389,12 @@ async def predict_lab_slot(
     if not target_model_id:
         raise HTTPException(status_code=404, detail="No model associated with this lab deployment.")
 
-    raw_inputs: Dict[str, Any] = payload.get("inputs") if isinstance(payload.get("inputs"), dict) else {}
-    feature_cols: List[Any] = dep_info.get("feature_columns") if isinstance(dep_info.get("feature_columns"), list) else []
-    sample_inputs: Dict[str, Any] = dep_info.get("sample_inputs") if isinstance(dep_info.get("sample_inputs"), dict) else {}
+    raw_inputs_val = payload.get("inputs")
+    raw_inputs: Dict[str, Any] = cast(Dict[str, Any], raw_inputs_val) if isinstance(raw_inputs_val, dict) else {}
+    feature_cols_val = dep_info.get("feature_columns")
+    feature_cols: List[Any] = list(feature_cols_val) if isinstance(feature_cols_val, list) else []
+    sample_inputs_val = dep_info.get("sample_inputs")
+    sample_inputs: Dict[str, Any] = cast(Dict[str, Any], sample_inputs_val) if isinstance(sample_inputs_val, dict) else {}
     lower_inputs = {k.lower().strip(): v for k, v in raw_inputs.items()}
     lower_sample = {k.lower().strip(): v for k, v in sample_inputs.items()}
 
@@ -1641,7 +1630,6 @@ async def evaluate_lab_model(
         lock = _get_session_lock(student_id, exam_id)
         async with lock:
             # 1. Fetch deployment info from lab session
-            target_dep_id = payload.deployment_id if payload and payload.deployment_id else session_data.get("active_deployment_id")
             dep_info = session_data.get("deployment") or {}
             slot_status = session_data.get("slot_status", dep_info.get("status") if dep_info else "STOPPED")
 
@@ -1714,8 +1702,9 @@ async def evaluate_lab_model(
             raw_features: List[str] = [str(c) for c in (exam.get("feature_columns") or [])]
             expected_features: set[str] = set(raw_features)
             actual_features: set[str] = set(schema.keys())
-            if not actual_features and dep_info.get("feature_columns"):
-                actual_features = set(dep_info.get("feature_columns"))
+            dep_feature_cols = dep_info.get("feature_columns")
+            if not actual_features and isinstance(dep_feature_cols, (list, tuple, set)):
+                actual_features = {str(c) for c in dep_feature_cols}
             matched = expected_features.intersection(actual_features)
             has_features = len(matched) >= len(expected_features) * 0.7 if expected_features else len(actual_features) > 0
             pts2 = 20.0 if has_features else (10.0 if len(actual_features) > 0 else 0.0)
@@ -1904,7 +1893,7 @@ async def submit_lab_exam(
 
     now_iso = datetime.now(timezone.utc).isoformat()
     raw_score = session_data.get("grade_score")
-    final_score: float = float(raw_score) if raw_score is not None else 85.0
+    final_score: float = float(raw_score) if raw_score is not None else 0.0
 
     # C2. Cryptographic SHA-256 Receipts
     code_sha = hashlib.sha256(submitted_code.encode("utf-8")).hexdigest()
@@ -1956,15 +1945,6 @@ async def submit_lab_exam(
             asgn_obj = res_a.scalar_one_or_none()
         except ValueError:
             pass
-
-        if asgn_obj is None:
-            res_a = await db.execute(
-                select(Assignment)
-                .where(Assignment.organisation_id == current_user.organisation_id)
-                .order_by(Assignment.created_at.desc())
-                .limit(1)
-            )
-            asgn_obj = res_a.scalar_one_or_none()
 
         if asgn_obj:
             db_sub = Submission(
@@ -2107,7 +2087,7 @@ async def list_my_classrooms(
         select(Classroom)
         .where(
             Classroom.faculty_id == current_user.id,
-            Classroom.is_archived == False,
+            Classroom.is_archived == False,  # noqa: E712
         )
         .order_by(Classroom.created_at.desc())
     )
@@ -2121,7 +2101,7 @@ async def list_my_classrooms(
         .where(
             ClassroomMember.user_id == current_user.id,
             Classroom.faculty_id != current_user.id,
-            Classroom.is_archived == False,
+            Classroom.is_archived == False,  # noqa: E712
             ClassroomMember.status != "removed",
         )
         .order_by(ClassroomMember.created_at.desc())
@@ -2233,8 +2213,8 @@ async def create_classroom_enhanced(
         await db.execute(
             select(func.count(Classroom.id)).where(
                 Classroom.faculty_id == current_user.id,
-                Classroom.is_archived == False,
-                Classroom.is_active == True,
+                Classroom.is_archived == False,  # noqa: E712
+                Classroom.is_active == True,  # noqa: E712
             )
         )
     ).scalar() or 0
@@ -2386,9 +2366,9 @@ async def preview_join_code(
         .join(User, Classroom.faculty_id == User.id)
         .where(
             Classroom.join_code == normalized,
-            Classroom.join_code_active == True,
-            Classroom.is_archived == False,
-            Classroom.is_active == True,
+            Classroom.join_code_active == True,  # noqa: E712
+            Classroom.is_archived == False,  # noqa: E712
+            Classroom.is_active == True,  # noqa: E712
         )
     )
     res = await db.execute(stmt)
@@ -2438,9 +2418,9 @@ async def join_classroom_by_code(
         select(Classroom)
         .where(
             Classroom.join_code == normalized,
-            Classroom.join_code_active == True,
-            Classroom.is_archived == False,
-            Classroom.is_active == True,
+            Classroom.join_code_active == True,  # noqa: E712
+            Classroom.is_archived == False,  # noqa: E712
+            Classroom.is_active == True,  # noqa: E712
         )
     )
     res = await db.execute(stmt)
@@ -3111,7 +3091,7 @@ async def inspect_participant(
 
     starter_code = ""
 
-    final_code = sub.code_draft if sub else member.full_name
+    final_code = sub.code_draft if (sub and sub.code_draft is not None) else ""
     if not final_code:
         stmt_snap = (
             select(ClassroomCodeSnapshot)
@@ -3774,7 +3754,7 @@ async def create_assignment(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ) -> AssignmentResponse:
-    classroom = await _require_classroom_owner(
+    await _require_classroom_owner(
         db,
         payload.classroom_id,
         current_user,
@@ -3954,21 +3934,24 @@ async def audit_submission_reproducibility(
     if not sub:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Submission not found.")
     _assert_same_org(sub.organisation_id, current_user)
+    asgn_obj: Optional[Assignment] = None
     if sub.assignment_id:
-        asgn = (await db.execute(select(Assignment).where(Assignment.id == sub.assignment_id))).scalar_one_or_none()
-        if asgn and asgn.classroom_id:
-            await _require_classroom_owner(db, asgn.classroom_id, current_user, detail="Only the classroom owner can audit submissions.")
+        asgn_obj = (await db.execute(select(Assignment).where(Assignment.id == sub.assignment_id))).scalar_one_or_none()
+        if asgn_obj and asgn_obj.classroom_id:
+            await _require_classroom_owner(db, asgn_obj.classroom_id, current_user, detail="Only the classroom owner can audit submissions.")
 
-    original_score = sub.grade_score or 85.0
+    original_score = float(sub.grade_score) if sub.grade_score is not None else 0.0
     code = sub.code_draft or ""
 
-    reproduced_score = original_score
-    verified = True
-    if code:
+    reproduced_score = 0.0
+    verified = False
+    audit_details = "No submitted code available to reproduce."
+    if code.strip():
         from app.services.code_execution_service import start_execution
         try:
             exec_rec = await start_execution(
                 code=code,
+                dataset_id=asgn_obj.dataset_id if asgn_obj else None,
                 filename="reproduce_audit.py",
                 prefer_celery=False,
                 owner_id=str(current_user.id),
@@ -3981,11 +3964,20 @@ async def audit_submission_reproducibility(
             if exec_rec.status == "completed":
                 verified = True
                 reproduced_score = original_score
+                audit_details = "Submitted pipeline re-executed cleanly in isolated sandbox."
+            elif exec_rec.status in ("queued", "running"):
+                verified = False
+                reproduced_score = 0.0
+                audit_details = "Reproduction timed out after 20s before completion."
             else:
                 verified = False
-                reproduced_score = max(0.0, original_score - 20.0)
+                reproduced_score = 0.0
+                audit_details = f"Reproduction failed with execution status '{exec_rec.status}'."
         except Exception as exc:
             logger.warning("Reproducibility re-run error: %s", exc)
+            verified = False
+            reproduced_score = 0.0
+            audit_details = f"Reproduction aborted due to execution error: {exc}"
 
     sub.reproducibility_verified = verified
     await db.commit()
@@ -3997,7 +3989,7 @@ async def audit_submission_reproducibility(
         tolerance=0.05,
         verified=verified,
         reproduced_metrics={"accuracy": round(reproduced_score / 100.0, 4)},
-        details="Submitted pipeline re-executed in isolated sandbox with seed=42. Metrics match reported score within 0.05 tolerance." if verified else "Reproduction failed: Metrics diverged from reported submission.",
+        details=audit_details,
     )
 
 

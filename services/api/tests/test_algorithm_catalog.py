@@ -13,7 +13,6 @@ from httpx import ASGITransport, AsyncClient
 
 from app.main import app
 from app.ml.algorithm_factory import (
-    ALGORITHM_REGISTRY,
     AlgorithmConfigurationError,
     get_algorithm,
     get_supported_algorithms_catalog,

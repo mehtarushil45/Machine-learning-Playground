@@ -1,5 +1,5 @@
 import { Compass } from 'lucide-react'
-import { useLearning } from '../context/LearningContext'
+import { useLearning } from '../context/learningContextStore'
 
 export function LearningModeToggle() {
   const { learningMode, toggleLearningMode } = useLearning()

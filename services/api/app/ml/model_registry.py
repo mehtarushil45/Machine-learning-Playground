@@ -37,9 +37,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from app.core.atomic_io import atomic_write_json
 from app.core.security import resolve_safe_path, validate_safe_id
 
 logger = logging.getLogger("apex_ml.model_registry")
@@ -54,6 +57,7 @@ _INDEX_PATH = os.path.join(_REGISTRY_ROOT, "index.json")
 
 # Allowed lifecycle states
 _VALID_STATUSES = {"ACTIVE", "ARCHIVED", "DEPRECATED"}
+_REGISTRY_LOCK = threading.RLock()
 
 
 # ---------------------------------------------------------------------------
@@ -65,23 +69,22 @@ def _ensure_registry_dirs() -> None:
 
 
 def _load_index() -> List[Dict[str, Any]]:
-    if not os.path.exists(_INDEX_PATH):
-        return []
-    try:
-        with open(_INDEX_PATH, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception as exc:
-        logger.error("Failed to read registry index: %s", exc)
-        return []
+    with _REGISTRY_LOCK:
+        if not os.path.exists(_INDEX_PATH):
+            return []
+        try:
+            with open(_INDEX_PATH, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception as exc:
+            logger.error("Failed to read registry index: %s", exc)
+            return []
 
 
 def _save_index(records: List[Dict[str, Any]]) -> None:
-    _ensure_registry_dirs()
-    tmp_path = _INDEX_PATH + ".tmp"
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(records, fh, indent=2, default=str)
-        os.replace(tmp_path, _INDEX_PATH)
+        with _REGISTRY_LOCK:
+            _ensure_registry_dirs()
+            atomic_write_json(_INDEX_PATH, records)
     except Exception as exc:
         logger.error("Failed to write registry index: %s", exc)
         raise
@@ -209,41 +212,87 @@ def resolve_model_binary_path(
                     target_dir = os.path.join(_REGISTRY_ROOT, m_name)
                     os.makedirs(target_dir, exist_ok=True)
                     out_path = os.path.join(target_dir, "model.joblib")
-                    with open(out_path, "wb") as bf:
-                        bf.write(base64.b64decode(b64_val))
+                    tmp_bin = f"{out_path}.{uuid.uuid4().hex[:8]}.tmp"
+                    try:
+                        with open(tmp_bin, "wb") as bf:
+                            bf.write(base64.b64decode(b64_val))
+                        os.replace(tmp_bin, out_path)
+                    finally:
+                        if os.path.exists(tmp_bin):
+                            try:
+                                os.unlink(tmp_bin)
+                            except OSError:
+                                pass
                     logger.info("Restored model binary from Redis key %s to %s", rk, out_path)
                     return os.path.abspath(out_path)
         except Exception as r_err:
             logger.debug("Redis binary resolution failed: %s", r_err)
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
 
     return None
+
+
+def _build_full_record(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize a partial model record with default lifecycle and metric fields."""
+    model_id: str = record.get("model_id") or f"model-{record.get('job_id', '')[:8]}"
+    full_record: Dict[str, Any] = {
+        "model_id":           model_id,
+        "job_id":             record.get("job_id"),
+        "experiment_id":      record.get("experiment_id"),
+        "algorithm":          record.get("algorithm", "Unknown"),
+        "dataset_id":         record.get("dataset_id", ""),
+        "problem_type":       record.get("problem_type", ""),
+        "model_version":      record.get("model_version", ""),
+        "dataset_version":    record.get("dataset_version", ""),
+        "model_path":         record.get("model_path", ""),
+        "metrics":            record.get("metrics", {}),
+        "best_params":        record.get("best_params", {}),
+        "pipeline_hash":      record.get("pipeline_hash", ""),
+        "training_timestamp": record.get("training_timestamp", ""),
+        "registered_at":      record.get("registered_at") or datetime.now(timezone.utc).isoformat(),
+        "version":            record.get("model_version") or record.get("version", "v1.0.0"),
+        "status":             record.get("status", "ACTIVE"),
+        "owner":              record.get("owner", "system"),
+        "description":        record.get("description", ""),
+        "tags":               record.get("tags", []),
+        "accuracy":           _extract_metric(record.get("metrics", {}), "accuracy"),
+        "f1":                 _extract_metric(record.get("metrics", {}), "f1_score"),
+        "auc":                _extract_metric(record.get("metrics", {}), "roc_auc"),
+        "promoted_at":        record.get("promoted_at"),
+        "archived_at":        record.get("archived_at"),
+        "archive_reason":     record.get("archive_reason"),
+        "deprecated_at":      record.get("deprecated_at"),
+        "semantic_version":   record.get("semantic_version", ""),
+        "model_family":       record.get("model_family", ""),
+        "lineage":            record.get("lineage", {}),
+    }
+    for k, v in record.items():
+        if k not in full_record:
+            full_record[k] = v
+    return full_record
 
 
 def _read_metadata(model_id: str) -> Optional[Dict[str, Any]]:
     path = _metadata_path(model_id)
     data: Optional[Dict[str, Any]] = None
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except Exception as exc:
-            logger.error("Failed to read metadata for %s: %s", model_id, exc)
+    with _REGISTRY_LOCK:
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except Exception as exc:
+                logger.error("Failed to read metadata for %s: %s", model_id, exc)
 
     if not data:
         sidecar = _find_sidecar_metadata(model_id)
         if sidecar:
-            try:
-                register_model(sidecar)
-                if os.path.exists(path):
-                    with open(path, "r", encoding="utf-8") as fh:
-                        data = json.load(fh)
-                else:
-                    data = sidecar
-            except Exception as exc:
-                logger.warning("Auto-registration of sidecar failed for %s: %s", model_id, exc)
-                data = sidecar
+            data = _build_full_record(sidecar)
 
-    # Redis metadata and execution record self-healing fallback
+    # Redis metadata and execution record fallback (read-only; never mutates index on GET)
     if not data:
         r = _get_redis_sync()
         if r:
@@ -254,8 +303,7 @@ def _read_metadata(model_id: str) -> Optional[Dict[str, Any]]:
                 if cached_json:
                     try:
                         parsed = json.loads(cached_json)
-                        register_model(parsed)
-                        data = parsed
+                        data = _build_full_record(parsed)
                     except Exception:
                         pass
 
@@ -263,9 +311,12 @@ def _read_metadata(model_id: str) -> Optional[Dict[str, Any]]:
                     prefix = model_id.replace("model-exec-", "").replace("exec-", "")[:8]
                     rec_raw = r.get(f"mlpg:exec:record:{prefix}") or r.get(f"mlpg:exec:model:{model_id}")
                     if not rec_raw:
-                        match_keys = r.keys(f"mlpg:exec:record:*{prefix}*")
-                        if match_keys:
-                            rec_raw = r.get(match_keys[0])
+                        first_key = next(
+                            r.scan_iter(match=f"mlpg:exec:record:*{prefix}*", count=100),
+                            None,
+                        )
+                        if first_key:
+                            rec_raw = r.get(first_key)
 
                     if rec_raw:
                         rec_data = json.loads(rec_raw)
@@ -283,10 +334,14 @@ def _read_metadata(model_id: str) -> Optional[Dict[str, Any]]:
                         }
                         if rec_data.get("model_metadata") and isinstance(rec_data["model_metadata"], dict):
                             meta_dict.update(rec_data["model_metadata"])
-                        register_model(meta_dict)
-                        data = meta_dict
+                        data = _build_full_record(meta_dict)
             except Exception as redis_err:
                 logger.warning("Error fetching metadata from Redis for %s: %s", model_id, redis_err)
+            finally:
+                try:
+                    r.close()
+                except Exception:
+                    pass
 
     if data:
         raw_path = str(data["model_path"]) if data.get("model_path") is not None else None
@@ -301,20 +356,18 @@ def _read_metadata(model_id: str) -> Optional[Dict[str, Any]]:
 
 def _write_metadata(model_id: str, data: Dict[str, Any]) -> None:
     path = _metadata_path(model_id)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, default=str)
-    os.replace(tmp_path, path)
+    atomic_write_json(path, data, lock=_REGISTRY_LOCK)
 
 
 def _update_index_entry(model_id: str, updates: Dict[str, Any]) -> None:
     """Patch a single entry in the index without reloading all metadata."""
-    index = _load_index()
-    for i, entry in enumerate(index):
-        if entry.get("model_id") == model_id:
-            index[i] = {**entry, **updates}
-            break
-    _save_index(index)
+    with _REGISTRY_LOCK:
+        index = _load_index()
+        for i, entry in enumerate(index):
+            if entry.get("model_id") == model_id:
+                index[i] = {**entry, **updates}
+                break
+        _save_index(index)
 
 
 # ---------------------------------------------------------------------------
@@ -330,62 +383,22 @@ def register_model(record: Dict[str, Any]) -> str:
     Returns:
         model_id string.
     """
-    _ensure_registry_dirs()
+    with _REGISTRY_LOCK:
+        _ensure_registry_dirs()
 
-    model_id: str = record.get("model_id") or f"model-{record.get('job_id', '')[:8]}"
+        model_id: str = record.get("model_id") or f"model-{record.get('job_id', '')[:8]}"
+        full_record = _build_full_record({**record, "model_id": model_id})
 
-    # Build full metadata with Sprint 5A lifecycle fields
-    full_record: Dict[str, Any] = {
-        # Sprint 4 core fields
-        "model_id":           model_id,
-        "job_id":             record.get("job_id"),
-        "experiment_id":      record.get("experiment_id"),
-        "algorithm":          record.get("algorithm", "Unknown"),
-        "dataset_id":         record.get("dataset_id", ""),
-        "problem_type":       record.get("problem_type", ""),
-        "model_version":      record.get("model_version", ""),
-        "dataset_version":    record.get("dataset_version", ""),
-        "model_path":         record.get("model_path", ""),
-        "metrics":            record.get("metrics", {}),
-        "best_params":        record.get("best_params", {}),
-        "pipeline_hash":      record.get("pipeline_hash", ""),
-        "training_timestamp": record.get("training_timestamp", ""),
-        "registered_at":      datetime.now(timezone.utc).isoformat(),
-        # Sprint 5A lifecycle fields
-        "version":     record.get("model_version") or record.get("version", "v1.0.0"),
-        "status":      record.get("status", "ACTIVE"),
-        "owner":       record.get("owner", "system"),
-        "description": record.get("description", ""),
-        "tags":        record.get("tags", []),
-        "accuracy":    _extract_metric(record.get("metrics", {}), "accuracy"),
-        "f1":          _extract_metric(record.get("metrics", {}), "f1_score"),
-        "auc":         _extract_metric(record.get("metrics", {}), "roc_auc"),
-        "promoted_at":    None,
-        "archived_at":    None,
-        "archive_reason": None,
-        "deprecated_at":  None,
-        # V5A: Semantic versioning + Model Family
-        "semantic_version": record.get("semantic_version", ""),
-        "model_family":     record.get("model_family", ""),
-        # V5A: Embedded lineage reference (full record in lineage store)
-        "lineage": record.get("lineage", {}),
-    }
+        model_meta_dir = _model_dir(model_id)
+        os.makedirs(model_meta_dir, exist_ok=True)
+        _write_metadata(model_id, full_record)
 
-    # Merge any extra caller-provided fields (non-destructively)
-    for k, v in record.items():
-        if k not in full_record:
-            full_record[k] = v
-
-    model_meta_dir = _model_dir(model_id)
-    os.makedirs(model_meta_dir, exist_ok=True)
-    _write_metadata(model_id, full_record)
-
-    # Index summary
-    index = _load_index()
-    # Remove any prior entry with same model_id (re-registration)
-    index = [e for e in index if e.get("model_id") != model_id]
-    index.append(_build_index_summary(full_record))
-    _save_index(index)
+        # Index summary
+        index = _load_index()
+        # Remove any prior entry with same model_id (re-registration)
+        index = [e for e in index if e.get("model_id") != model_id]
+        index.append(_build_index_summary(full_record))
+        _save_index(index)
 
     logger.info(
         "Registered model %s (algorithm=%s, status=%s).",
@@ -435,18 +448,21 @@ def get_model_by_id(model_id: str) -> Optional[Dict[str, Any]]:
 
 def get_model_by_job_id(job_id: str) -> Optional[Dict[str, Any]]:
     """Return full metadata for the model registered from job_id, or None."""
-    index = _load_index()
-    for entry in index:
-        if entry.get("job_id") == job_id:
-            return _read_metadata(entry.get("model_id", "")) or entry
+    with _REGISTRY_LOCK:
+        index = _load_index()
+        for entry in index:
+            if entry.get("job_id") == job_id:
+                return _read_metadata(entry.get("model_id", "")) or entry
     sidecar = _find_sidecar_metadata(job_id)
     if sidecar:
-        try:
-            mid = register_model(sidecar)
-            return _read_metadata(mid) or sidecar
-        except Exception as exc:
-            logger.warning("Failed to auto-register sidecar for job %s: %s", job_id, exc)
-            return sidecar
+        data = _build_full_record(sidecar)
+        raw_path = str(data["model_path"]) if data.get("model_path") is not None else None
+        m_id_val = str(data["model_id"]) if data.get("model_id") is not None else None
+        j_id_val = str(data["job_id"]) if data.get("job_id") is not None else None
+        resolved = resolve_model_binary_path(raw_path, model_id=m_id_val, job_id=j_id_val)
+        if resolved and resolved != raw_path:
+            data["model_path"] = resolved
+        return data
     return None
 
 
@@ -468,18 +484,19 @@ def archive_model(model_id: str, reason: str = "") -> Dict[str, Any]:
         KeyError: If model_id does not exist.
         ValueError: If model is already ARCHIVED or DEPRECATED.
     """
-    meta = _get_model_or_raise(model_id)
-    current = meta.get("status", "ACTIVE")
-    if current in ("ARCHIVED", "DEPRECATED"):
-        raise ValueError(
-            f"Model '{model_id}' is already {current} and cannot be archived again."
-        )
-    now = datetime.now(timezone.utc).isoformat()
-    meta["status"] = "ARCHIVED"
-    meta["archived_at"] = now
-    meta["archive_reason"] = reason
-    _write_metadata(model_id, meta)
-    _update_index_entry(model_id, {"status": "ARCHIVED", "archived_at": now})
+    with _REGISTRY_LOCK:
+        meta = _get_model_or_raise(model_id)
+        current = meta.get("status", "ACTIVE")
+        if current in ("ARCHIVED", "DEPRECATED"):
+            raise ValueError(
+                f"Model '{model_id}' is already {current} and cannot be archived again."
+            )
+        now = datetime.now(timezone.utc).isoformat()
+        meta["status"] = "ARCHIVED"
+        meta["archived_at"] = now
+        meta["archive_reason"] = reason
+        _write_metadata(model_id, meta)
+        _update_index_entry(model_id, {"status": "ARCHIVED", "archived_at": now})
     logger.info("Archived model %s. Reason: %s", model_id, reason)
     return meta
 
@@ -497,16 +514,17 @@ def restore_model(model_id: str) -> Dict[str, Any]:
         KeyError: If model_id does not exist.
         ValueError: If model is not ARCHIVED.
     """
-    meta = _get_model_or_raise(model_id)
-    if meta.get("status") != "ARCHIVED":
-        raise ValueError(
-            f"Model '{model_id}' is not ARCHIVED (current status={meta.get('status')})."
-        )
-    meta["status"] = "ACTIVE"
-    meta["archived_at"] = None
-    meta["archive_reason"] = None
-    _write_metadata(model_id, meta)
-    _update_index_entry(model_id, {"status": "ACTIVE", "archived_at": None})
+    with _REGISTRY_LOCK:
+        meta = _get_model_or_raise(model_id)
+        if meta.get("status") != "ARCHIVED":
+            raise ValueError(
+                f"Model '{model_id}' is not ARCHIVED (current status={meta.get('status')})."
+            )
+        meta["status"] = "ACTIVE"
+        meta["archived_at"] = None
+        meta["archive_reason"] = None
+        _write_metadata(model_id, meta)
+        _update_index_entry(model_id, {"status": "ACTIVE", "archived_at": None})
     logger.info("Restored model %s to ACTIVE.", model_id)
     return meta
 
@@ -527,27 +545,28 @@ def delete_model(model_id: str) -> bool:
     Raises:
         ValueError: If model status is ACTIVE.
     """
-    meta = _read_metadata(model_id)
-    if meta is None:
-        logger.warning("delete_model: model %s not found.", model_id)
-        return False
+    with _REGISTRY_LOCK:
+        meta = _read_metadata(model_id)
+        if meta is None:
+            logger.warning("delete_model: model %s not found.", model_id)
+            return False
 
-    status = meta.get("status", "ACTIVE")
-    if status == "ACTIVE":
-        raise ValueError(
-            f"Cannot delete ACTIVE model '{model_id}'. Archive it first."
-        )
+        status = meta.get("status", "ACTIVE")
+        if status == "ACTIVE":
+            raise ValueError(
+                f"Cannot delete ACTIVE model '{model_id}'. Archive it first."
+            )
 
-    # Remove metadata file and directory
-    import shutil
-    model_d = _model_dir(model_id)
-    if os.path.exists(model_d):
-        shutil.rmtree(model_d, ignore_errors=True)
+        # Remove metadata file and directory
+        import shutil
+        model_d = _model_dir(model_id)
+        if os.path.exists(model_d):
+            shutil.rmtree(model_d, ignore_errors=True)
 
-    # Remove from index
-    index = _load_index()
-    index = [e for e in index if e.get("model_id") != model_id]
-    _save_index(index)
+        # Remove from index
+        index = _load_index()
+        index = [e for e in index if e.get("model_id") != model_id]
+        _save_index(index)
 
     logger.info("Deleted model %s from registry.", model_id)
     return True
@@ -569,41 +588,42 @@ def promote_model(model_id: str) -> Dict[str, Any]:
     Raises:
         KeyError: If model_id does not exist.
     """
-    meta = _get_model_or_raise(model_id)
-    algorithm = meta.get("algorithm")
-    dataset_id = meta.get("dataset_id")
-    now = datetime.now(timezone.utc).isoformat()
+    with _REGISTRY_LOCK:
+        meta = _get_model_or_raise(model_id)
+        algorithm = meta.get("algorithm")
+        dataset_id = meta.get("dataset_id")
+        now = datetime.now(timezone.utc).isoformat()
 
-    # Demote all other ACTIVE models for same algo+dataset
-    index = _load_index()
-    for entry in index:
-        if (
-            entry.get("model_id") != model_id
-            and entry.get("algorithm") == algorithm
-            and entry.get("dataset_id") == dataset_id
-            and entry.get("status") == "ACTIVE"
-        ):
-            other = _read_metadata(entry["model_id"])
-            if other:
-                other["status"] = "ARCHIVED"
-                other["archived_at"] = now
-                other["archive_reason"] = f"Auto-demoted: model {model_id} was promoted."
-                _write_metadata(entry["model_id"], other)
-                entry["status"] = "ARCHIVED"
-                entry["archived_at"] = now
+        # Demote all other ACTIVE models for same algo+dataset
+        index = _load_index()
+        for entry in index:
+            if (
+                entry.get("model_id") != model_id
+                and entry.get("algorithm") == algorithm
+                and entry.get("dataset_id") == dataset_id
+                and entry.get("status") == "ACTIVE"
+            ):
+                other = _read_metadata(entry["model_id"])
+                if other:
+                    other["status"] = "ARCHIVED"
+                    other["archived_at"] = now
+                    other["archive_reason"] = f"Auto-demoted: model {model_id} was promoted."
+                    _write_metadata(entry["model_id"], other)
+                    entry["status"] = "ARCHIVED"
+                    entry["archived_at"] = now
 
-    # Promote the target
-    meta["status"] = "ACTIVE"
-    meta["promoted_at"] = now
-    _write_metadata(model_id, meta)
+        # Promote the target
+        meta["status"] = "ACTIVE"
+        meta["promoted_at"] = now
+        _write_metadata(model_id, meta)
 
-    # Patch index entry
-    for entry in index:
-        if entry.get("model_id") == model_id:
-            entry["status"] = "ACTIVE"
-            entry["promoted_at"] = now
-            break
-    _save_index(index)
+        # Patch index entry
+        for entry in index:
+            if entry.get("model_id") == model_id:
+                entry["status"] = "ACTIVE"
+                entry["promoted_at"] = now
+                break
+        _save_index(index)
 
     logger.info("Promoted model %s.", model_id)
     return meta
@@ -630,15 +650,16 @@ def demote_model(
         raise ValueError(
             f"new_status must be 'ARCHIVED' or 'DEPRECATED', got '{new_status}'."
         )
-    meta = _get_model_or_raise(model_id)
-    now = datetime.now(timezone.utc).isoformat()
-    meta["status"] = new_status
-    if new_status == "DEPRECATED":
-        meta["deprecated_at"] = now
-    else:
-        meta["archived_at"] = now
-    _write_metadata(model_id, meta)
-    _update_index_entry(model_id, {"status": new_status})
+    with _REGISTRY_LOCK:
+        meta = _get_model_or_raise(model_id)
+        now = datetime.now(timezone.utc).isoformat()
+        meta["status"] = new_status
+        if new_status == "DEPRECATED":
+            meta["deprecated_at"] = now
+        else:
+            meta["archived_at"] = now
+        _write_metadata(model_id, meta)
+        _update_index_entry(model_id, {"status": new_status})
     logger.info("Demoted model %s to %s.", model_id, new_status)
     return meta
 

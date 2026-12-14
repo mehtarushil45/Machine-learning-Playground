@@ -1,6 +1,8 @@
 {
     "js/ts.tsdk.path": "node_modules\\typescript\\lib",
     "python.defaultInterpreterPath": "${workspaceFolder}/services/api/.venv/Scripts/python.exe",
+    "python.analysis.diagnosticMode": "workspace",
+    "python.analysis.typeCheckingMode": "standard",
     "css.lint.unknownAtRules": "ignore",
     "css.lint.unknownProperties": "ignore",
     "css.lint.validProperties": [

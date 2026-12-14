@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 from alembic import op
-from sqlalchemy.dialects import postgresql
 
 revision = "l1a2b3c4d5e2"
 down_revision = "k1a2b3c4d5e1"

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Compass, ListChecks } from 'lucide-react'
-import { useLearning } from '../context/LearningContext'
+import { useLearning } from '../context/learningContextStore'
 
 export interface GuideStep {
   title: string

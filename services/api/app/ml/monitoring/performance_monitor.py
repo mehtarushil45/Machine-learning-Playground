@@ -6,11 +6,14 @@ import math
 import uuid
 import threading
 from datetime import datetime, timezone
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Optional
+
+from app.ml.monitoring import monitoring_registry
 
 SCHEMA_VERSION = "6b.1.0"
 
-_file_lock = threading.Lock()
+_file_lock = threading.RLock()
+
 
 def _atomic_append(filepath: str, lines: List[str]):
     with _file_lock:
@@ -20,13 +23,21 @@ def _atomic_append(filepath: str, lines: List[str]):
             with open(filepath, 'r', encoding='utf-8') as f:
                 content = f.readlines()
         content.extend(lines)
-        tmp_path = filepath + ".tmp"
-        with open(tmp_path, 'w', encoding='utf-8') as f:
-            f.writelines(content)
-        os.replace(tmp_path, filepath)
+        tmp_path = f"{filepath}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                f.writelines(content)
+            os.replace(tmp_path, filepath)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
 
 def load_actuals(monitoring_id: str, limit: int = 1000) -> List[dict]:
-    dir_path = os.path.join('uploads', 'monitoring', monitoring_id, 'actuals')
+    dir_path = monitoring_registry._actuals_dir(monitoring_id)
     if not os.path.exists(dir_path):
         return []
     
@@ -95,7 +106,7 @@ def compute_roc_auc(y_scores: List[float], y_actual: List) -> Optional[float]:
     if not y_scores or not y_actual:
         return None
     
-    binary_actual = [1 if str(a) == '1' else 0 for a in y_actual]
+    binary_actual = [1 if str(a).strip().lower() in ('1', 'true', 'yes', '1.0') else 0 for a in y_actual]
     if sum(binary_actual) == 0 or sum(binary_actual) == len(binary_actual):
         return None
         
@@ -159,9 +170,12 @@ def compute_performance_metrics(matched_pairs: List[tuple], metrics_config: List
         if 'accuracy' in metrics_config:
             metrics['accuracy'] = compute_accuracy(y_pred, y_actual)
         pr_f1 = compute_precision_recall_f1(y_pred, y_actual)
-        if 'precision' in metrics_config: metrics['precision'] = pr_f1['precision']
-        if 'recall' in metrics_config: metrics['recall'] = pr_f1['recall']
-        if 'f1' in metrics_config: metrics['f1'] = pr_f1['f1']
+        if 'precision' in metrics_config:
+            metrics['precision'] = pr_f1['precision']
+        if 'recall' in metrics_config:
+            metrics['recall'] = pr_f1['recall']
+        if 'f1' in metrics_config:
+            metrics['f1'] = pr_f1['f1']
         if 'roc_auc' in metrics_config and valid_scores and len(valid_scores) == len(y_actual):
             metrics['roc_auc'] = compute_roc_auc(y_scores, y_actual)
             
@@ -209,18 +223,29 @@ def compare_vs_baseline(current_metrics: dict, baseline_metrics: dict, degradati
 def run_performance_check(monitoring_id: str, model_id: str, prediction_records: List[dict], performance_baseline: dict, config: dict) -> dict:
     actuals = load_actuals(monitoring_id, limit=5000)
     matched = match_predictions_to_actuals(prediction_records, actuals)
-    
-    if len(matched) < 50:
-        return {"insufficient_data": True, "matched_actuals_count": len(matched)}
-        
-    task_type = config.get('task_type', 'unknown')
-    metrics_config = config.get('metrics', ['accuracy', 'f1', 'rmse', 'mae'])
-    
+
+    min_actuals = int(config.get('min_actuals', 50))
+    if len(matched) < min_actuals:
+        return {"insufficient_data": True, "matched_actuals_count": len(matched), "min_required": min_actuals}
+
+    task_type = (
+        config.get('task_type')
+        or performance_baseline.get('task_type')
+        or 'unknown'
+    )
+    metrics_config = config.get('metrics', ['accuracy', 'f1', 'precision', 'recall', 'rmse', 'mae'])
+    baseline_metrics = (
+        performance_baseline.get('training_metrics')
+        or performance_baseline.get('metrics')
+        or performance_baseline
+    )
+
     current_metrics = compute_performance_metrics(matched, metrics_config, task_type)
-    
+
     degradation_threshold = config.get('degradation_threshold', 0.05)
-    comparison = compare_vs_baseline(current_metrics, performance_baseline, degradation_threshold)
-    
+    comparison = compare_vs_baseline(current_metrics, baseline_metrics, degradation_threshold)
+    degraded = bool(comparison.get('degradation_detected', False))
+
     severity = 'INFO'
     if 'accuracy' in comparison['deltas']:
         acc_delta = comparison['deltas']['accuracy']
@@ -228,26 +253,36 @@ def run_performance_check(monitoring_id: str, model_id: str, prediction_records:
             severity = 'CRITICAL'
         elif acc_delta < -0.05:
             severity = 'WARNING'
-            
+    elif degraded:
+        severity = 'WARNING'
+
+    primary_metric = 'rmse' if task_type == 'regression' else 'accuracy'
+
     return {
         "report_id": "pr-" + uuid.uuid4().hex[:8],
         "schema_version": "6b.1.0",
         "monitoring_id": monitoring_id,
         "model_id": model_id,
         "matched_actuals_count": len(matched),
+        "task_type": task_type,
+        "primary_metric_name": primary_metric,
         "metrics": current_metrics,
+        "baseline": baseline_metrics if isinstance(baseline_metrics, dict) else {},
         "comparison": comparison,
+        "degradation_detected": degraded,
+        "performance_degraded": degraded,
         "severity": severity,
         "generated_at": datetime.now(timezone.utc).isoformat()
     }
 
+
 def submit_actuals(monitoring_id: str, actuals_list: List[dict]) -> dict:
     if not actuals_list:
         return {"submitted_count": 0, "date": ""}
-        
+
     dt_now = datetime.now(timezone.utc)
     date_str = dt_now.strftime("%Y-%m-%d")
-    filepath = os.path.join('uploads', 'monitoring', monitoring_id, 'actuals', f'{date_str}.jsonl')
+    filepath = os.path.join(monitoring_registry._actuals_dir(monitoring_id), f'{date_str}.jsonl')
     
     lines = []
     for record in actuals_list:

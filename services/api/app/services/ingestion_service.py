@@ -27,25 +27,27 @@ import io
 import logging
 import os
 import re
-import sys
+import tempfile
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Any, cast
+from typing import Any, Iterator, cast
 
 from fastapi import HTTPException, UploadFile, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.ingestion.storage_backend import (
-    LocalFileSystemBackend,
     StorageBackend,
     StorageError,
     StorageLocation,
     get_configured_backend,
 )
+from app.models.job import Job
 from app.schemas.dataset import DatasetUploadV2Response
 from app.schemas.job import JobResponse, JobStatusEnum
-from app.services.job_service import _JOBS_STORE, is_redis_available
+from app.services.job_service import _JOBS_LOCK, _JOBS_STORE, is_redis_available
 
 logger = logging.getLogger("apex_ingestion.service")
 
@@ -113,6 +115,7 @@ class IngestionService:
         *,
         user_id: str,
         organisation_id: str,
+        db: AsyncSession | None = None,
     ) -> DatasetUploadV2Response:
         """Validate, stream-store, and enqueue a v2 dataset ingestion job.
 
@@ -218,7 +221,43 @@ class IngestionService:
                 "encoding": None,
             },
         )
-        _JOBS_STORE[job_id] = job
+        with _JOBS_LOCK:
+            _JOBS_STORE[job_id] = job
+
+        if db is not None:
+            user_uuid = None
+            try:
+                candidate_user_uuid = uuid.UUID(user_id)
+                from app.models.user import User as UserModel
+                u_check = await db.execute(select(UserModel.id).where(UserModel.id == candidate_user_uuid))
+                if u_check.scalar_one_or_none() is not None:
+                    user_uuid = candidate_user_uuid
+            except Exception:
+                user_uuid = None
+            try:
+                db_job = Job(
+                    id=uuid.UUID(job_id),
+                    user_id=user_uuid,
+                    owner_id=user_id,
+                    dataset_id=None,
+                    status=JobStatusEnum.QUEUED.value,
+                    job_type="ingestion",
+                    algorithm="dataset_ingestion",
+                    target_column="",
+                    feature_columns=[],
+                    job_metadata=job.metadata,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(db_job)
+                await db.commit()
+            except Exception as db_exc:
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
+                logger.warning("DB ingestion job insert failed (using in-memory store): %s", db_exc)
+
         logger.info(
             "Ingestion job created — job_id=%s dataset_id=%s org=%s file='%s' size=%d bytes",
             job_id, dataset_id, organisation_id, safe_name, size_bytes,
@@ -344,54 +383,66 @@ class IngestionService:
             HTTPException 413: File exceeds max_bytes.
             HTTPException 500: Any storage failure (OSError, StorageError, etc.).
         """
-        from app.ingestion.storage_backend import StorageLocation  # noqa: PLC0415
 
-        # ── Collect all chunks, enforcing the size limit ───────────────────
-        chunks: list[bytes] = [first_chunk]
-        total = len(first_chunk)
-
-        while True:
-            chunk = await file.read(_STREAM_CHUNK)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                max_mb = max_bytes // (1024 * 1024)
-                raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail=(
-                        f"File size exceeds the {max_mb} MB upload limit. "
-                        f"({total:,} bytes received before abort)."
-                    ),
-                )
-            chunks.append(chunk)
-
-        # ── Persist through the backend ────────────────────────────────────
+        # ── Stream chunks into a spooled temp file (caps RAM to <= 4 MB) ─────
+        spool = tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024)
         try:
-            location = self._backend.save_stream(
-                chunks=iter(chunks),
-                dataset_id=dataset_id,
-                filename=filename,
-                organisation_id=organisation_id,
-            )
-        except StorageError as exc:
-            logger.error(
-                "StorageBackend failed for dataset_id=%s file='%s': %s",
-                dataset_id, filename, exc,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to store uploaded dataset: {exc}",
-            ) from exc
-        except OSError as exc:
-            logger.error(
-                "OSError storing dataset_id=%s file='%s': %s",
-                dataset_id, filename, exc,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to store uploaded dataset on disk: {exc}",
-            ) from exc
+            spool.write(first_chunk)
+            total = len(first_chunk)
+
+            while True:
+                chunk = await file.read(_STREAM_CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    max_mb = max_bytes // (1024 * 1024)
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=(
+                            f"File size exceeds the {max_mb} MB upload limit. "
+                            f"({total:,} bytes received before abort)."
+                        ),
+                    )
+                spool.write(chunk)
+
+            spool.seek(0)
+
+            def _iter_spooled() -> Iterator[bytes]:
+                while True:
+                    block = spool.read(_STREAM_CHUNK)
+                    if not block:
+                        break
+                    yield block
+
+            # ── Persist through the backend ────────────────────────────────
+            try:
+                location = self._backend.save_stream(
+                    chunks=_iter_spooled(),
+                    dataset_id=dataset_id,
+                    filename=filename,
+                    organisation_id=organisation_id,
+                )
+            except StorageError as exc:
+                logger.error(
+                    "StorageBackend failed for dataset_id=%s file='%s': %s",
+                    dataset_id, filename, exc,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to store uploaded dataset: {exc}",
+                ) from exc
+            except OSError as exc:
+                logger.error(
+                    "OSError storing dataset_id=%s file='%s': %s",
+                    dataset_id, filename, exc,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to store uploaded dataset on disk: {exc}",
+                ) from exc
+        finally:
+            spool.close()
 
         return location
 

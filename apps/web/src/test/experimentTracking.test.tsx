@@ -85,9 +85,10 @@ describe('Experiment Tracking & Model Diagnostics', () => {
         <ThresholdOptimizer
           job={mockJob}
           targetColumn="course"
-          baseMetrics={mockJob.metadata?.metrics as any}
-          confusionMatrix={mockJob.metadata?.confusion_matrix as any}
+          baseMetrics={mockJob.metadata?.metrics as Record<string, number | string> | undefined}
+          confusionMatrix={mockJob.metadata?.confusion_matrix as number[][] | undefined}
         />
+
       );
 
       expect(screen.getByText(/Threshold Optimizer \(course\) & Confusion Matrix/i)).toBeInTheDocument();
@@ -104,8 +105,8 @@ describe('Experiment Tracking & Model Diagnostics', () => {
         <ThresholdOptimizer
           job={mockJob}
           targetColumn="course"
-          baseMetrics={mockJob.metadata?.metrics as any}
-          confusionMatrix={mockJob.metadata?.confusion_matrix as any}
+          baseMetrics={mockJob.metadata?.metrics as Record<string, number | string> | undefined}
+          confusionMatrix={mockJob.metadata?.confusion_matrix as number[][] | undefined}
         />
       );
 
@@ -124,8 +125,8 @@ describe('Experiment Tracking & Model Diagnostics', () => {
         <ThresholdOptimizer
           job={mockJob}
           targetColumn="course"
-          baseMetrics={mockJob.metadata?.metrics as any}
-          confusionMatrix={mockJob.metadata?.confusion_matrix as any}
+          baseMetrics={mockJob.metadata?.metrics as Record<string, number | string> | undefined}
+          confusionMatrix={mockJob.metadata?.confusion_matrix as number[][] | undefined}
         />
       );
 

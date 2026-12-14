@@ -110,8 +110,8 @@ def save_artifact(
     filename = _ARTIFACT_TYPES[artifact_type]
     if not filename.endswith(".json"):
         raise ValueError(
-            f"save_artifact() only supports JSON artifacts. "
-            f"Model binaries must be saved via save_trained_model()."
+            "save_artifact() only supports JSON artifacts. "
+            "Model binaries must be saved via save_trained_model()."
         )
 
     path = os.path.join(target_dir, filename)

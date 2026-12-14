@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useContext } from 'react';
+import React, { useState, useEffect, useContext, useCallback } from 'react';
 import {
   Plus,
   KeyRound,
@@ -14,7 +14,8 @@ import {
   type MyClassroomsResponse,
   type ClassroomSummary,
 } from '../../services/api';
-import { AuthContext } from '../../providers/AuthContext';
+import { extractErrorMessage } from '../../utils/errorUtils';
+import { AuthContext } from '../../providers/authContextStore';
 import { CreateClassroomModal } from './CreateClassroomModal';
 import { JoinClassroomModal } from './JoinClassroomModal';
 import { StudentDetailsModal } from './StudentDetailsModal';
@@ -22,12 +23,14 @@ import { StudentDetailsModal } from './StudentDetailsModal';
 interface ClassroomEntryViewProps {
   onOpenClassroom: (classroom: ClassroomSummary, role: 'owner' | 'student') => void;
   onResumeExam: (resumeInfo: { classroom_id: string; classroom_name: string; assignment_id: string }) => void;
+  onNavigateToLogin?: () => void;
   onShowToast?: (title: string, description?: string, type?: 'success' | 'info' | 'error') => void;
 }
 
 export const ClassroomEntryView: React.FC<ClassroomEntryViewProps> = ({
   onOpenClassroom,
   onResumeExam,
+  onNavigateToLogin,
   onShowToast,
 }) => {
   const authCtx = useContext(AuthContext);
@@ -42,8 +45,16 @@ export const ClassroomEntryView: React.FC<ClassroomEntryViewProps> = ({
 
   // Modals
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const [showJoinModal, setShowJoinModal] = useState(false);
-  const [prefilledJoinCode, setPrefilledJoinCode] = useState('');
+  const [prefilledJoinCode, setPrefilledJoinCode] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    const urlParams = new URLSearchParams(window.location.search);
+    return urlParams.get('join') || urlParams.get('code') || '';
+  });
+  const [showJoinModal, setShowJoinModal] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    const urlParams = new URLSearchParams(window.location.search);
+    return Boolean(urlParams.get('join') || urlParams.get('code'));
+  });
   const [detailsClassroomId, setDetailsClassroomId] = useState<string | null>(null);
 
 
@@ -51,31 +62,29 @@ export const ClassroomEntryView: React.FC<ClassroomEntryViewProps> = ({
   // Active section tab: 'all' | 'owned' | 'joined'
   const [activeTab, setActiveTab] = useState<'all' | 'owned' | 'joined'>('all');
 
-  const fetchMyClassrooms = async () => {
+  const fetchMyClassrooms = useCallback(async () => {
     setIsLoading(true);
     try {
       const res = await ClassroomService.listMyClassrooms();
       setData(res);
-    } catch (err: any) {
-      onShowToast?.('Fetch Error', err.message || 'Could not load your classrooms.', 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Fetch Error', extractErrorMessage(err, 'Could not load your classrooms.'), 'error');
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [onShowToast]);
 
   useEffect(() => {
-    fetchMyClassrooms();
-
-    // Check URL parameters for ?join=CODE or ?code=CODE (Part B2 / C3)
-    if (typeof window !== 'undefined') {
-      const urlParams = new URLSearchParams(window.location.search);
-      const codeFromUrl = urlParams.get('join') || urlParams.get('code');
-      if (codeFromUrl) {
-        setPrefilledJoinCode(codeFromUrl);
-        setShowJoinModal(true);
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) {
+        void fetchMyClassrooms();
       }
-    }
-  }, []);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchMyClassrooms]);
 
   const handleJoinSuccess = (classroomId: string, status: string) => {
     setShowJoinModal(false);
@@ -116,9 +125,13 @@ export const ClassroomEntryView: React.FC<ClassroomEntryViewProps> = ({
             </div>
           </div>
           <button
+            type="button"
             onClick={() => {
-              // Redirect to login preserving code in query
-              window.location.href = `/login?redirect=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+              if (onNavigateToLogin) {
+                onNavigateToLogin();
+              } else if (typeof window !== 'undefined') {
+                window.location.hash = '#login';
+              }
             }}
             className="px-4 py-2 rounded-xl bg-[#EF4444] text-white font-bold text-xs hover:bg-[#DC2626] transition-all"
           >

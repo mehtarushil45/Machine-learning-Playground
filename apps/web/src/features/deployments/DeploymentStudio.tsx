@@ -16,7 +16,8 @@
  * - Live Probabilities & Session History: Interactive results with class distributions
  *   and recent inference logs.
  */
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { extractErrorMessage } from '../../utils/errorUtils';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Rocket,
@@ -50,6 +51,7 @@ import {
 import { DriftMonitoringPanel } from './DriftMonitoringPanel';
 import { useProject } from '../../providers/ProjectContext';
 import { fetchJobDetails } from '../../services/jobService';
+import { resolveApiBase } from '../../services/apiClient';
 import {
   LocalDeploymentService,
   type LocalDeploymentResponse,
@@ -180,8 +182,17 @@ function SmartFeatureInput({
   onChange: (v: string) => void;
 }) {
   const type = schema?.type || 'numeric';
-  const hasCategories = type === 'categorical' && schema?.categories && schema.categories.length > 0;
-  const isBoolean = type === 'boolean' || (schema?.categories?.length === 2 && schema.categories.includes('0') && schema.categories.includes('1'));
+  const cats = schema?.categories;
+  const hasCategories = type === 'categorical' && Array.isArray(cats) && cats.length > 0;
+  const isBoolean = type === 'boolean' || (cats?.length === 2 && cats.includes('0') && cats.includes('1'));
+  const isValidCat = hasCategories && cats ? cats.includes(value) : true;
+  const selectedCat = hasCategories && cats ? (isValidCat ? value : cats[0]) : value;
+
+  useEffect(() => {
+    if (hasCategories && cats && !isValidCat && cats.length > 0) {
+      onChange(cats[0]);
+    }
+  }, [hasCategories, isValidCat, cats, onChange]);
 
   const inputStyle: React.CSSProperties = {
     width: '100%',
@@ -196,20 +207,10 @@ function SmartFeatureInput({
     transition: 'all 150ms ease',
   };
 
-  if (hasCategories) {
-    const cats = schema!.categories!;
-    const isValid = cats.includes(value);
-    const selected = isValid ? value : cats[0];
-
-    useEffect(() => {
-      if (!isValid && cats.length > 0) {
-        onChange(cats[0]);
-      }
-    }, [isValid, cats, onChange]);
-
+  if (hasCategories && cats) {
     return (
       <select
-        value={selected}
+        value={selectedCat}
         onChange={(e) => onChange(e.target.value)}
         style={{ ...inputStyle, cursor: 'pointer' }}
       >
@@ -260,14 +261,16 @@ function SmartFeatureInput({
 }
 
 /* ─── API Integration Snippet Panel ────────────────────────── */
+type SnippetTabId = 'curl' | 'curl-batch' | 'python' | 'python-batch' | 'javascript';
+
 function ApiIntegrationTabs({
   endpointUrl,
   samplePayload,
 }: {
   endpointUrl: string;
-  samplePayload: Record<string, any>;
+  samplePayload: Record<string, unknown>;
 }) {
-  const [activeTab, setActiveTab] = useState<'curl' | 'curl-batch' | 'python' | 'python-batch' | 'javascript'>('curl');
+  const [activeTab, setActiveTab] = useState<SnippetTabId>('curl');
   const [copied, setCopied] = useState(false);
 
   const authToken = 'YOUR_ACCESS_TOKEN';
@@ -373,16 +376,18 @@ console.log("Prediction:", data.prediction);`;
         }}
       >
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-          {[
-            { id: 'curl', label: 'cURL (Single)' },
-            { id: 'curl-batch', label: 'cURL (Batch CSV)' },
-            { id: 'python', label: 'Python (Single)' },
-            { id: 'python-batch', label: 'Python (Batch CSV)' },
-            { id: 'javascript', label: 'Node.js' },
-          ].map((tab) => (
+          {(
+            [
+              { id: 'curl', label: 'cURL (Single)' },
+              { id: 'curl-batch', label: 'cURL (Batch CSV)' },
+              { id: 'python', label: 'Python (Single)' },
+              { id: 'python-batch', label: 'Python (Batch CSV)' },
+              { id: 'javascript', label: 'Node.js' },
+            ] as const
+          ).map((tab) => (
             <button
               key={tab.id}
-              onClick={() => setActiveTab(tab.id as any)}
+              onClick={() => setActiveTab(tab.id)}
               style={{
                 padding: '4px 10px',
                 borderRadius: 6,
@@ -516,6 +521,16 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
     }
   }, []);
 
+  const activeJobRef = useRef(activeJob);
+  useEffect(() => {
+    activeJobRef.current = activeJob;
+  }, [activeJob]);
+
+  const onShowToastRef = useRef(onShowToast);
+  useEffect(() => {
+    onShowToastRef.current = onShowToast;
+  }, [onShowToast]);
+
   // Fetch deployment on mount / selection / job change
   useEffect(() => {
     if (selectedDeploymentId) {
@@ -528,7 +543,7 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
           }
         })
         .catch((err) => {
-          onShowToast?.('Load Error', err?.detail || err?.message, 'error');
+          onShowToastRef.current?.('Load Error', err?.detail || err?.message, 'error');
         });
       return;
     }
@@ -544,45 +559,53 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
       .catch(() => {});
 
     // Refresh activeJob metadata if missing
-    if (!activeJob?.metadata?.['model_id'] || !activeJob?.metadata?.['metrics']) {
+    if (!activeJobRef.current?.metadata?.['model_id'] || !activeJobRef.current?.metadata?.['metrics']) {
       fetchJobDetails(jobId)
         .then((full) => {
           if (full) setActiveJob(full);
         })
         .catch(() => {});
     }
-  }, [selectedDeploymentId, jobId, loadHistory]);
+  }, [selectedDeploymentId, jobId, loadHistory, setActiveJob]);
 
   // Synchronize input fields when deployment is ready
+  const depFeatureColumns = deployment?.feature_columns;
+  const depInputSchema = deployment?.input_schema;
+  const depSampleInputs = deployment?.sample_inputs;
   useEffect(() => {
-    if (deployment?.feature_columns) {
-      const init: Record<string, string> = {};
-      const sample = deployment.sample_inputs || {};
-      deployment.feature_columns.forEach((col) => {
-        const schema = deployment.input_schema?.[col];
-        const sampleVal = sample[col];
+    if (!depFeatureColumns) return;
+    const init: Record<string, string> = {};
+    const sample = depSampleInputs || {};
+    depFeatureColumns.forEach((col) => {
+      const schema = depInputSchema?.[col];
+      const sampleVal = sample[col];
 
-        if (schema?.type === 'categorical' && schema.categories && schema.categories.length > 0) {
-          if (sampleVal != null && schema.categories.includes(String(sampleVal))) {
-            init[col] = String(sampleVal);
-          } else {
-            init[col] = schema.categories[0];
-          }
-        } else if (schema?.type === 'boolean') {
-          if (sampleVal != null && ['0', '1', 'true', 'false'].includes(String(sampleVal).toLowerCase())) {
-            init[col] = String(sampleVal);
-          } else {
-            init[col] = '1';
-          }
-        } else if (sampleVal != null) {
+      if (schema?.type === 'categorical' && schema.categories && schema.categories.length > 0) {
+        if (sampleVal != null && schema.categories.includes(String(sampleVal))) {
           init[col] = String(sampleVal);
         } else {
-          init[col] = '';
+          init[col] = schema.categories[0];
         }
-      });
-      setInputValues(init);
-    }
-  }, [deployment?.deployment_id, deployment?.feature_columns]);
+      } else if (schema?.type === 'boolean') {
+        if (sampleVal != null && ['0', '1', 'true', 'false'].includes(String(sampleVal).toLowerCase())) {
+          init[col] = String(sampleVal);
+        } else {
+          init[col] = '1';
+        }
+      } else if (sampleVal != null) {
+        init[col] = String(sampleVal);
+      } else {
+        init[col] = '';
+      }
+    });
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) setInputValues(init);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [deployment?.deployment_id, depFeatureColumns, depInputSchema, depSampleInputs]);
 
   /* ── Computed Metadata ── */
   const friendlyAlgorithmName = useMemo(() => {
@@ -593,17 +616,18 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
       .replace(/\b\w/g, (c) => c.toUpperCase());
   }, [activeJob?.algorithm, deployment]);
 
+  const depDatasetName = deployment?.dataset_name;
+  const jobNotes = activeJob?.metadata?.['notes'] as string | undefined;
   const friendlyDatasetName = useMemo(() => {
-    if (deployment?.dataset_name) return deployment.dataset_name;
-    const notes = activeJob?.metadata?.['notes'] as string | undefined;
-    if (notes && notes.includes('Trained on ')) {
-      const match = notes.match(/Trained on ([\w\.-]+)/);
+    if (depDatasetName) return depDatasetName;
+    if (jobNotes && jobNotes.includes('Trained on ')) {
+      const match = jobNotes.match(/Trained on ([\w.-]+)/);
       if (match) return match[1];
     }
     return 'Uploaded Training Dataset';
-  }, [deployment?.dataset_name, activeJob?.metadata]);
+  }, [depDatasetName, jobNotes]);
 
-  const metrics = deployment?.metrics || (activeJob?.metadata?.['metrics'] as Record<string, any> | undefined);
+  const metrics = deployment?.metrics || (activeJob?.metadata?.['metrics'] as Record<string, number> | undefined);
 
   const isRunning = deployment?.status === 'RUNNING' || deployment?.status === 'READY';
   const isStopped = deployment?.status === 'STOPPED';
@@ -626,8 +650,8 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
       setDeployment(updated);
       onShowToast?.('Endpoint Started', 'Serving traffic on port 8000.', 'success');
       onDeploymentChange?.();
-    } catch (err: any) {
-      onShowToast?.('Start Failed', err?.detail || err?.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Start Failed', extractErrorMessage(err), 'error');
     } finally {
       setDeployLoading(false);
     }
@@ -641,8 +665,8 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
       setDeployment(updated);
       onShowToast?.('Endpoint Stopped', 'Model artifact preserved in registry.', 'info');
       onDeploymentChange?.();
-    } catch (err: any) {
-      onShowToast?.('Stop Failed', err?.detail || err?.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Stop Failed', extractErrorMessage(err), 'error');
     } finally {
       setDeployLoading(false);
     }
@@ -656,8 +680,8 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
       setDeployment(updated);
       onShowToast?.('Endpoint Restarted', 'Model reloaded into cache.', 'success');
       onDeploymentChange?.();
-    } catch (err: any) {
-      onShowToast?.('Restart Failed', err?.detail || err?.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Restart Failed', extractErrorMessage(err), 'error');
     } finally {
       setDeployLoading(false);
     }
@@ -671,8 +695,8 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
       setDeployment(updated);
       onShowToast?.('Endpoint Active!', 'Model artifact reloaded.', 'success');
       onDeploymentChange?.();
-    } catch (err: any) {
-      onShowToast?.('Redeploy Failed', err?.detail || err?.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Redeploy Failed', extractErrorMessage(err), 'error');
     } finally {
       setDeployLoading(false);
     }
@@ -738,7 +762,7 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
     setPredResult(null);
 
     // Build payload according to feature schema types
-    const inputs: Record<string, any> = {};
+    const inputs: Record<string, string | number | boolean> = {};
     for (const [k, v] of Object.entries(inputValues)) {
       const schema = deployment.input_schema?.[k];
       if (schema?.type === 'categorical' || schema?.type === 'text') {
@@ -760,8 +784,8 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
 
       // Refresh persisted prediction records from backend
       await loadHistory(deployment.deployment_id);
-    } catch (err: any) {
-      const msg = err?.detail || err?.message || 'Prediction failed';
+    } catch (err: unknown) {
+      const msg = extractErrorMessage(err, 'Prediction failed');
       setPredError(msg);
       onShowToast?.('Prediction Error', msg, 'error');
       if (deployment) {
@@ -781,8 +805,8 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
         `${deployment.algorithm || 'model'}_template.csv`
       );
       onShowToast?.('Template CSV Downloaded', 'Populate this CSV with your unseen data.', 'success');
-    } catch (err: any) {
-      onShowToast?.('Template Download Failed', err?.message || 'Error creating CSV template', 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Template Download Failed', extractErrorMessage(err, 'Error creating CSV template'), 'error');
     } finally {
       setTemplateLoading(false);
     }
@@ -816,8 +840,8 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
         'success'
       );
       await loadHistory(deployment.deployment_id);
-    } catch (err: any) {
-      const msg = err?.detail || err?.message || 'Batch prediction failed';
+    } catch (err: unknown) {
+      const msg = extractErrorMessage(err, 'Batch prediction failed');
       setBatchError(msg);
       onShowToast?.('Batch Scoring Error', msg, 'error');
     } finally {
@@ -842,8 +866,8 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
         `${deployment?.algorithm || 'model'}_batch_predictions.csv`
       );
       onShowToast?.('CSV Downloaded', 'Enriched batch predictions CSV downloaded successfully.', 'success');
-    } catch (err: any) {
-      onShowToast?.('Download Failed', err?.message || 'Could not download predictions CSV', 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Download Failed', extractErrorMessage(err, 'Could not download predictions CSV'), 'error');
     } finally {
       setEnrichedDownloading(false);
     }
@@ -1249,7 +1273,12 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
                       style={{ overflow: 'hidden', marginTop: 12 }}
                     >
                       <ApiIntegrationTabs
-                        endpointUrl={`http://localhost:8000/api/v1/local-deployments/${deployment.deployment_id}/predict`}
+                        endpointUrl={(() => {
+                          const apiBase = resolveApiBase();
+                          const path = `${apiBase}/local-deployments/${deployment.deployment_id}/predict`;
+                          if (path.startsWith('http')) return path;
+                          return typeof window !== 'undefined' ? `${window.location.origin}${path}` : path;
+                        })()}
                         samplePayload={deployment.sample_inputs || {}}
                       />
                     </motion.div>
@@ -1574,7 +1603,7 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
                         }}
                       >
                         {deployment.feature_columns.map((colName) => {
-                          const schema = deployment.input_schema[colName];
+                          const schema = deployment.input_schema?.[colName];
                           const colType = schema?.type || 'numeric';
 
                           return (
@@ -1803,6 +1832,7 @@ export const DeploymentStudio: React.FC<DeploymentStudioProps> = ({
                               setBatchResult(null);
                               setBatchError(null);
                             }
+                            e.target.value = '';
                           }}
                         />
 

@@ -1,6 +1,6 @@
 import React from 'react'
 import { Tooltip } from '../../../components/ui/Tooltip'
-import { useLearning } from '../context/LearningContext'
+import { useLearning } from '../context/learningContextStore'
 
 const METRIC_DEFINITIONS: Record<string, { summary: string; formula?: string; whenToUse: string }> = {
   accuracy: {

@@ -20,7 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Dict, List, Optional, cast
 
 import logging
 import re
@@ -94,7 +94,11 @@ if hasattr(pipe, "named_steps"):
                         num_cols.extend(c_list)
 else:
     algo_name = type(pipe).__name__
-    is_cls = hasattr(pipe, "classes_") or "classifier" in algo_name.lower() or "forest" in algo_name.lower() or "svc" in algo_name.lower()
+    algo_lower_fallback = algo_name.lower()
+    if "regressor" in algo_lower_fallback or "regression" in algo_lower_fallback:
+        is_cls = hasattr(pipe, "classes_")
+    else:
+        is_cls = hasattr(pipe, "classes_") or "classifier" in algo_lower_fallback or "svc" in algo_lower_fallback
 if not feat_cols:
     if hasattr(pipe, "feature_names_in_"):
         feat_cols = [str(c) for c in pipe.feature_names_in_]
@@ -188,7 +192,6 @@ async def _kill_process_tree(proc: Optional[asyncio.subprocess.Process], sig: in
     pid = proc.pid
     if sys.platform != "win32":
         try:
-            import signal
             pgid = os.getpgid(pid)
             os.killpg(pgid, sig)
         except ProcessLookupError:
@@ -271,7 +274,7 @@ def _finish_project_execution(project_id: str, finished_exec_id: str) -> None:
                 try:
                     from services.worker.tasks.code_execution_task import execute_code_sandbox
                     next_rec.is_celery = True
-                    execute_code_sandbox.delay(
+                    cast(Any, execute_code_sandbox).delay(
                         exec_id=next_rec.exec_id,
                         code=next_rec.code,
                         filename=next_rec.filename,
@@ -390,7 +393,7 @@ async def start_execution(
         try:
             from services.worker.tasks.code_execution_task import execute_code_sandbox
             rec.is_celery = True
-            execute_code_sandbox.delay(
+            cast(Any, execute_code_sandbox).delay(
                 exec_id=exec_id,
                 code=code,
                 filename=filename,
@@ -519,9 +522,9 @@ async def _run_execution(
     except Exception as stage_exc:
         logger.warning("Error staging dataset files into execution sandbox: %s", stage_exc)
 
-    # Synthesize demo dataset.csv ONLY when no real dataset was mounted into the sandbox
+    # Stage demo dataset.csv ONLY when no dataset_id was requested (blank scratchpad execution)
     dest_canonical = os.path.join(sandbox, "dataset.csv")
-    if not os.path.exists(dest_canonical) and primary_csv is None:
+    if not rec.dataset_id and not os.path.exists(dest_canonical) and primary_csv is None:
         try:
             import numpy as np
             import pandas as pd
@@ -538,24 +541,11 @@ async def _run_execution(
                 "category": np.random.choice(["A", "B", "C"], size=n_samples),
                 "target": np.random.choice([0, 1], size=n_samples),
             })
-            code_targets = re.findall(r'(?:target_col|target)\s*=\s*[\'"]([^\'"]+)[\'"]', rec.code)
-            for t_col in code_targets:
-                col_name = str(t_col)
-                if col_name not in demo_df.columns:
-                    demo_df[col_name] = list(np.random.choice([0, 1], size=n_samples))
-            if "loan_status" in rec.code and "loan_status" not in demo_df.columns:
-                demo_df["loan_status"] = list(np.random.choice([0, 1], size=n_samples))
-
             demo_df.to_csv(dest_canonical, index=False)
-            csv_refs = re.findall(r'[\'"]([^\'"]+\.csv)[\'"]', rec.code)
-            for ref in csv_refs:
-                ref_base = os.path.basename(ref)
-                if ref_base:
-                    ref_dest = resolve_safe_path(sandbox, ref_base, raise_http=False)
-                    if not ref_dest.exists():
-                        demo_df.to_csv(ref_dest, index=False)
         except Exception as syn_exc:
-            logger.debug("Local synthetic dataset generation failed: %s", syn_exc)
+            logger.debug("Local scratchpad dataset generation failed: %s", syn_exc)
+    elif rec.dataset_id and primary_csv is None:
+        logger.warning("Requested dataset_id '%s' could not be staged into sandbox.", rec.dataset_id)
 
     # Clean, isolated execution environment: strict allowlist of harmless variables only
     env = {
@@ -575,6 +565,8 @@ async def _run_execution(
     stdout_lines: List[str] = []
     stderr_lines: List[str] = []
 
+    effective_mem_limit_mb = max(rec.memory_limit_mb, 4096)
+
     try:
         preexec = None
         if sys.platform != "win32":
@@ -582,7 +574,7 @@ async def _run_execution(
                 os.setsid()
                 try:
                     import resource
-                    limit_bytes = max(rec.memory_limit_mb, 4096) * 1024 * 1024
+                    limit_bytes = effective_mem_limit_mb * 1024 * 1024
                     resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
                 except Exception:
                     pass
@@ -619,13 +611,13 @@ async def _run_execution(
         rec.stdout = "\n".join(stdout_lines)
         rec.stderr = "\n".join(stderr_lines)
 
-        is_oom = any("MemoryError" in l or "allocate" in l.lower() for l in stderr_lines) or proc.returncode in (137, -9)
+        is_oom = any("MemoryError" in line or "allocate" in line.lower() for line in stderr_lines) or proc.returncode in (137, -9)
 
         if is_oom:
             rec.status = "out_of_memory"
             rec.exit_code = 137
-            rec.error = f"Out of memory: execution exceeded limit of {rec.memory_limit_mb}MB."
-            await rec._queue.put(f"[ML Playground] OUT OF MEMORY: Exceeded {rec.memory_limit_mb}MB limit.")
+            rec.error = f"Out of memory: execution exceeded limit of {effective_mem_limit_mb}MB."
+            await rec._queue.put(f"[ML Playground] OUT OF MEMORY: Exceeded {effective_mem_limit_mb}MB limit.")
         elif proc.returncode == 0:
             rec.artifacts = _detect_artifacts(sandbox)
             if rec.artifacts:
@@ -649,9 +641,13 @@ async def _run_execution(
                             num_cols = list(meta_info.get("numeric_columns") or [])
                             is_cls = bool(meta_info.get("is_cls", False))
 
-                            detected_prob_type = "classification" if (
-                                is_cls or "classifier" in algo_name.lower() or "forest" in algo_name.lower()
-                            ) else "regression"
+                            algo_lower = algo_name.lower()
+                            if "regressor" in algo_lower or "regression" in algo_lower:
+                                detected_prob_type = "regression"
+                            elif is_cls or "classifier" in algo_lower:
+                                detected_prob_type = "classification"
+                            else:
+                                detected_prob_type = "regression"
 
                             model_meta = {
                                 "model_id": model_id,
@@ -680,17 +676,24 @@ async def _run_execution(
                             # Sync to Redis cache for cross-tier resiliency
                             try:
                                 from app.config import settings
-                                import redis, base64
+                                import redis
+                                import base64
                                 r_url = getattr(settings, "redis_url", None) or os.getenv("REDIS_URL", "redis://localhost:6379/0")
                                 sync_r = redis.from_url(r_url, decode_responses=True)
-                                raw_meta = json.dumps(model_meta)
-                                sync_r.set(f"mlpg:registry:model:{model_id}", raw_meta, ex=2592000)
-                                sync_r.set(f"mlpg:registry:model:exec-{rec.exec_id[:8]}", raw_meta, ex=2592000)
-                                if os.path.exists(dest_model_path):
-                                    with open(dest_model_path, "rb") as bf:
-                                        b64_bytes = base64.b64encode(bf.read()).decode("ascii")
-                                        sync_r.set(f"mlpg:model:binary:{model_id}", b64_bytes, ex=604800)
-                                        sync_r.set(f"mlpg:model:binary:exec-{rec.exec_id[:8]}", b64_bytes, ex=604800)
+                                try:
+                                    raw_meta = json.dumps(model_meta)
+                                    sync_r.set(f"mlpg:registry:model:{model_id}", raw_meta, ex=2592000)
+                                    sync_r.set(f"mlpg:registry:model:exec-{rec.exec_id[:8]}", raw_meta, ex=2592000)
+                                    if os.path.exists(dest_model_path):
+                                        with open(dest_model_path, "rb") as bf:
+                                            b64_bytes = base64.b64encode(bf.read()).decode("ascii")
+                                            sync_r.set(f"mlpg:model:binary:{model_id}", b64_bytes, ex=604800)
+                                            sync_r.set(f"mlpg:model:binary:exec-{rec.exec_id[:8]}", b64_bytes, ex=604800)
+                                finally:
+                                    try:
+                                        sync_r.close()
+                                    except Exception:
+                                        pass
                             except Exception as sync_exc:
                                 logger.warning("Failed to sync code execution model to Redis: %s", sync_exc)
 

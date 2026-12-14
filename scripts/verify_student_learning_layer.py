@@ -5,7 +5,6 @@ Runs against FastAPI TestClient to verify all requirements for Parts A through F
 
 import sys
 import os
-import json
 
 # Add services/api/app to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "services", "api")))
@@ -111,8 +110,8 @@ def test_part_c_guided_lessons():
     assert res_lessons.status_code == 200
     lessons = res_lessons.json()
     print(f"[C1] Guided Curriculum Loaded: {len(lessons)} total lessons.")
-    for l in lessons[:3]:
-        print(f"     * {l['id']}: {l['title']} (Citation: {l.get('primary_source')[:50]}...)")
+    for lesson in lessons[:3]:
+        print(f"     * {lesson['id']}: {lesson['title']} (Citation: {lesson.get('primary_source')[:50]}...)")
 
     # Honest knowledge check test on lesson-02 (option 1 is correct)
     res_fail = client.post(
@@ -171,7 +170,7 @@ def test_part_e_copilot_server_policy():
         json={"prompt": "write code for random forest"},
         headers={"X-User-Id": "student-e2e"},
     )
-    print(f"[E2] Copilot 'write code' request under explain-only policy:")
+    print("[E2] Copilot 'write code' request under explain-only policy:")
     print(f"     Status: {res_code_req.status_code}, Reply snippet: {res_code_req.json().get('reply')[:85]}...")
     assert "Explain-Only Mode" in res_code_req.json().get("reply")
 
@@ -180,7 +179,7 @@ def test_part_e_copilot_server_policy():
         json={"prompt": "what is data leakage and how do I prevent it?"},
         headers={"X-User-Id": "student-e2e"},
     )
-    print(f"[E2] Copilot 'conceptual explain' request:")
+    print("[E2] Copilot 'conceptual explain' request:")
     print(f"     Status: {res_exp_req.status_code}, Reply snippet: {res_exp_req.json().get('reply')[:85]}...")
     assert res_exp_req.json().get("allowed") is True
 

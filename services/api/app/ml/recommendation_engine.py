@@ -29,6 +29,7 @@ import pandas as pd
 from sklearn.base import clone
 from sklearn.metrics import (
     accuracy_score,
+    average_precision_score,
     balanced_accuracy_score,
     f1_score,
     mean_absolute_error,
@@ -37,12 +38,12 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import KFold, StratifiedKFold, train_test_split
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import LabelEncoder
 
 from app.config import settings
 from app.ml.algorithm_factory import (
     ALGORITHM_REGISTRY,
     AlgorithmDefinition,
-    get_algorithm,
     is_package_available,
 )
 from app.ml.dataset_loader import DatasetContext
@@ -90,8 +91,8 @@ def _create_dataset_context(df: pd.DataFrame, target_col: str, feature_cols: Lis
             dt_cols.append(col)
         else:
             try:
-                coerced = pd.to_numeric(series.dropna(), errors="coerce")
-                if len(coerced) > 0 and (coerced.notna().sum() / len(coerced)) >= 0.95:
+                coerced = pd.Series(pd.to_numeric(pd.Series(series).dropna(), errors="coerce"))
+                if len(coerced) > 0 and (int(coerced.notna().to_numpy().sum()) / len(coerced)) >= 0.95:
                     num_cols.append(col)
                     continue
             except Exception:
@@ -246,10 +247,23 @@ def compute_fold_score(
                             classes = np.unique(np.asarray(y_val))
                         pos_label = classes[1] if len(classes) > 1 else 1
                         y_val_binary = (y_val == pos_label).astype(int)
-                        val_score = float(roc_auc_score(y_val_binary, y_prob_col))
+                        if metric_name == "pr_auc":
+                            val_score = float(average_precision_score(y_val_binary, y_prob_col))
+                        else:
+                            val_score = float(roc_auc_score(y_val_binary, y_prob_col))
                         return val_score, val_score
                     else:
-                        val_score = float(roc_auc_score(y_val, y_prob, multi_class="ovr", average="macro"))
+                        if metric_name == "pr_auc":
+                            classes = getattr(estimator, "classes_", None)
+                            if classes is None:
+                                classes = np.unique(np.asarray(y_val))
+                            per_class = [
+                                float(average_precision_score((np.asarray(y_val) == cls).astype(int), y_prob[:, idx]))
+                                for idx, cls in enumerate(classes)
+                            ]
+                            val_score = float(np.mean(per_class))
+                        else:
+                            val_score = float(roc_auc_score(y_val, y_prob, multi_class="ovr", average="macro"))
                         return val_score, val_score
                 elif hasattr(estimator, "decision_function"):
                     y_scores = estimator.decision_function(X_val)
@@ -258,7 +272,10 @@ def compute_fold_score(
                         classes = np.unique(np.asarray(y_val))
                     pos_label = classes[1] if len(classes) > 1 else 1
                     y_val_binary = (y_val == pos_label).astype(int)
-                    val_score = float(roc_auc_score(y_val_binary, y_scores))
+                    if metric_name == "pr_auc":
+                        val_score = float(average_precision_score(y_val_binary, y_scores))
+                    else:
+                        val_score = float(roc_auc_score(y_val_binary, y_scores))
                     return val_score, val_score
             except Exception as exc:
                 logger.debug("ROC-AUC probability scoring fallback to macro-F1: %s", exc)
@@ -310,6 +327,9 @@ def evaluate_candidate_cv(
 
     X = dataframe[feature_columns]
     y = dataframe[target_column]
+    if task_type == "classification" and definition.key in ("xgboost_classifier", "lightgbm_classifier"):
+        le = LabelEncoder()
+        y = pd.Series(le.fit_transform(y.astype(str)), index=y.index)
 
     try:
         ctx = _create_dataset_context(dataframe, target_column, feature_columns)
@@ -1162,21 +1182,21 @@ def run_recommendation_benchmark(
         "boosting": (2, "Low"),
         "kernel": (1, "Very Low"),
     }
-    
+
     for cand in completed_candidates:
         cand.validation_score = cand.score
         cand.metric_used = chosen_metric
         cand.training_time_seconds = cand.training_seconds
-        
+
         if cand.score is not None and cand.score_std is not None and effective_folds > 0:
             margin = 1.96 * (cand.score_std / math.sqrt(effective_folds))
             cand.ci_lower = round(cand.score - margin, 4)
             cand.ci_upper = round(cand.score + margin, 4)
-            
+
         interp = category_interpretability.get(cand.category, (3, "Moderate"))
         cand.interpretability_score = interp[0]
         cand.interpretability_label = interp[1]
-        
+
         if cand.training_time_seconds and cand.training_time_seconds > 5.0:
             cand.risk_flags.append("High training latency")
         if cand.category == "tree" and train_rows < 100:

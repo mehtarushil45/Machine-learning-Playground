@@ -13,9 +13,7 @@ from httpx import ASGITransport, AsyncClient
 from app.dependencies import get_current_active_user, get_current_user, get_db
 from app.main import app
 from app.models.dataset import Dataset, DatasetStatus
-from app.models.organisation import Organisation
 from app.models.recommendation import RecommendationJob, RecommendationJobStatus
-from app.models.user import User
 
 
 @pytest.fixture

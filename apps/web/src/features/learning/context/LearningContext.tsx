@@ -9,10 +9,11 @@
  * - Private pilot signal telemetry
  */
 
-import React, { createContext, useContext, useEffect, useState, useMemo, useCallback } from 'react'
-import { HeadsUpCard, PitfallStory, LearningProjectState } from '../rules/types'
+import React, { useEffect, useState, useMemo, useCallback } from 'react'
+import { PitfallStory, LearningProjectState } from '../rules/types'
 import { evaluateHeadsUpRules } from '../rules/registry'
-import { getInMemoryAccessToken } from '../../../services/apiClient'
+import { apiClient, getInMemoryAccessToken } from '../../../services/apiClient'
+import { LearningContext, type LearningContextValue } from './learningContextStore'
 
 function learningHeaders(includeJson = false): Record<string, string> {
   const headers: Record<string, string> = { 'X-ML-Auth': '1' }
@@ -25,21 +26,6 @@ function learningHeaders(includeJson = false): Record<string, string> {
   }
   return headers
 }
-
-interface LearningContextValue {
-  learningMode: boolean
-  toggleLearningMode: () => void
-  learningAidsAllowed: boolean
-  setLearningAidsAllowed: (allowed: boolean) => void
-  activeCards: HeadsUpCard[]
-  dismissCard: (ruleId: string) => void
-  resetDismissedCards: () => void
-  stories: PitfallStory[]
-  loadStoryDataset: (storyId: string) => Promise<any>
-  logSignal: (eventType: string, cardId?: string, lessonId?: string, page?: string) => void
-}
-
-const LearningContext = createContext<LearningContextValue | null>(null)
 
 export function LearningProvider({
   children,
@@ -64,21 +50,39 @@ export function LearningProvider({
   const [learningAidsAllowed, setLearningAidsAllowed] = useState<boolean>(initialLearningAidsAllowed)
 
   // Dismissed cards per project
+  const dismissedStorageKey = projectState?.dataset?.datasetId
+    ? `apex_dismissed_cards_${projectState.dataset.datasetId}`
+    : 'apex_dismissed_cards'
+
   const [dismissedCardIds, setDismissedCardIds] = useState<Set<string>>(() => {
     try {
-      const stored = localStorage.getItem('apex_dismissed_cards')
+      const stored = localStorage.getItem(dismissedStorageKey)
       return stored ? new Set(JSON.parse(stored)) : new Set()
     } catch {
       return new Set()
     }
   })
 
+  useEffect(() => {
+    const timer = Promise.resolve().then(() => {
+      try {
+        const stored = localStorage.getItem(dismissedStorageKey)
+        setDismissedCardIds(stored ? new Set(JSON.parse(stored)) : new Set())
+      } catch {
+        setDismissedCardIds(new Set())
+      }
+    })
+    return () => {
+      void timer
+    }
+  }, [dismissedStorageKey])
+
   const [stories, setStories] = useState<PitfallStory[]>([])
 
   // Telemetry logger (Part F)
   const logSignal = useCallback((eventType: string, cardId?: string, lessonId?: string, page?: string) => {
     try {
-      fetch('/api/v1/learning/signals', {
+      fetch(apiClient.getUrl('/learning/signals'), {
         method: 'POST',
         credentials: 'include',
         headers: learningHeaders(true),
@@ -97,7 +101,7 @@ export function LearningProvider({
 
   // Fetch pitfall stories
   useEffect(() => {
-    fetch('/api/v1/learning/stories', {
+    fetch(apiClient.getUrl('/learning/stories'), {
       credentials: 'include',
       headers: learningHeaders(false),
     })
@@ -115,7 +119,9 @@ export function LearningProvider({
       const next = !prev
       try {
         localStorage.setItem('apex_learning_mode_enabled', JSON.stringify(next))
-      } catch {}
+      } catch {
+        // ignore storage quota errors
+      }
       logSignal('learning_mode_toggled', undefined, undefined, window.location.pathname)
       return next
     })
@@ -126,19 +132,23 @@ export function LearningProvider({
       const next = new Set(prev)
       next.add(ruleId)
       try {
-        localStorage.setItem('apex_dismissed_cards', JSON.stringify(Array.from(next)))
-      } catch {}
+        localStorage.setItem(dismissedStorageKey, JSON.stringify(Array.from(next)))
+      } catch {
+        // ignore storage quota errors
+      }
       logSignal('card_dismissed', ruleId, undefined, window.location.pathname)
       return next
     })
-  }, [logSignal])
+  }, [logSignal, dismissedStorageKey])
 
   const resetDismissedCards = useCallback(() => {
     setDismissedCardIds(new Set())
     try {
-      localStorage.removeItem('apex_dismissed_cards')
-    } catch {}
-  }, [])
+      localStorage.removeItem(dismissedStorageKey)
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [dismissedStorageKey])
 
   // Evaluate active Heads-Up cards from real project state
   const activeCards = useMemo(() => {
@@ -152,15 +162,15 @@ export function LearningProvider({
   const loadStoryDataset = useCallback(
     async (storyId: string) => {
       try {
-        const res = await fetch(`/api/v1/learning/stories/${encodeURIComponent(storyId)}/load`, {
+        const res = await fetch(apiClient.getUrl(`/learning/stories/${encodeURIComponent(storyId)}/load`), {
           method: 'POST',
           credentials: 'include',
           headers: learningHeaders(false),
         })
         if (!res.ok) throw new Error('Failed to load story dataset')
         return await res.json()
-      } catch (err: any) {
-        alert(err.message || 'Error loading story dataset')
+      } catch (err: unknown) {
+        console.warn('Error loading story dataset:', err)
         return null
       }
     },
@@ -181,24 +191,4 @@ export function LearningProvider({
   }
 
   return <LearningContext.Provider value={value}>{children}</LearningContext.Provider>
-}
-
-export function useLearning() {
-  const context = useContext(LearningContext)
-  if (!context) {
-    // Provide safe fallback if component is rendered outside provider
-    return {
-      learningMode: true,
-      toggleLearningMode: () => {},
-      learningAidsAllowed: true,
-      setLearningAidsAllowed: () => {},
-      activeCards: [],
-      dismissCard: () => {},
-      resetDismissedCards: () => {},
-      stories: [],
-      loadStoryDataset: async () => null,
-      logSignal: () => {},
-    }
-  }
-  return context
 }

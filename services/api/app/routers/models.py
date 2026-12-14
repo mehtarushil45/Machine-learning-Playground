@@ -50,14 +50,11 @@ from app.ml.model_lineage import get_lineage, list_lineage
 from app.ml.model_version_manager import (
     list_families,
     get_family_by_key,
-    get_champion,
-    get_challengers,
     set_champion,
     record_rollback_event,
 )
 from app.ml.model_governance import (
     get_governance,
-    get_event_log,
     get_valid_transitions,
     transition_state,
     rollback_governance,
@@ -67,7 +64,7 @@ from app.ml.model_governance import (
 from app.ml.algorithm_factory import ALGORITHM_REGISTRY
 
 from app.core.security import extract_role_value, validate_safe_id
-from app.dependencies import _ADMIN_ROLES, CurrentUser, get_current_active_user
+from app.dependencies import CurrentUser, get_current_active_user
 from app.ml.resource_ownership import get_ownership
 
 logger = logging.getLogger("apex_ml.router.models")

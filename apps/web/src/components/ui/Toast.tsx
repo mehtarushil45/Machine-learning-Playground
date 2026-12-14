@@ -1,58 +1,7 @@
 import React from 'react'
-import {
-  CheckCircle2,
-  AlertOctagon,
-  Info,
-  AlertTriangle,
-  X,
-  type LucideIcon,
-} from 'lucide-react'
+import { X } from 'lucide-react'
 import { cn } from '../../utils/cn'
-
-export type ToastVariant = 'success' | 'error' | 'info' | 'warning'
-
-export interface ToastVariantConfig {
-  icon: LucideIcon
-  iconColor: string
-  borderColor: string
-  bgColor: string
-  accentBorder: string  // left-border color (brand motif)
-}
-
-/**
- * Blueberry & Maroon Toast Notifications.
- * Each variant has a colored 3px left border as the visual accent — no neon glows.
- */
-export const TOAST_VARIANT_CONFIGS: Record<ToastVariant, ToastVariantConfig> = {
-  success: {
-    icon: CheckCircle2,
-    iconColor: 'text-[#C9A24B]',           // gold
-    borderColor: 'border-[rgba(107,92,166,0.25)]',
-    bgColor: 'bg-[#1B1530]/95',
-    accentBorder: 'border-l-[#C9A24B]',    // gold left accent
-  },
-  error: {
-    icon: AlertOctagon,
-    iconColor: 'text-[#B23A4E]',           // error red
-    borderColor: 'border-[rgba(110,20,35,0.35)]',
-    bgColor: 'bg-[#1B1530]/95',
-    accentBorder: 'border-l-[#6E1423]',    // maroon left accent
-  },
-  info: {
-    icon: Info,
-    iconColor: 'text-[#6C5CA6]',           // blueberry
-    borderColor: 'border-[rgba(107,92,166,0.25)]',
-    bgColor: 'bg-[#1B1530]/95',
-    accentBorder: 'border-l-[#4B3B7C]',   // blueberry left accent
-  },
-  warning: {
-    icon: AlertTriangle,
-    iconColor: 'text-amber-400',
-    borderColor: 'border-[rgba(107,92,166,0.20)]',
-    bgColor: 'bg-[#1B1530]/95',
-    accentBorder: 'border-l-amber-500',
-  },
-}
+import { TOAST_VARIANT_CONFIGS, type ToastVariant } from './toastConfig'
 
 export interface ToastProps extends React.HTMLAttributes<HTMLDivElement> {
   variant?: ToastVariant

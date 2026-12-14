@@ -25,11 +25,11 @@ import io
 import json
 import logging
 import os
-import sys
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence
 import uuid
 
 import joblib
@@ -42,7 +42,6 @@ from app.ml.model_registry import (
     get_active_model,
     get_latest_model,
     get_model_by_id,
-    list_models,
 )
 
 # Sprint 6 modules
@@ -97,6 +96,8 @@ class ModelContainer:
         self.target_column: str = metadata.get("target_column", "target")
         self.dataset_version: Optional[str] = metadata.get("dataset_version")
         self.classes_: Optional[np.ndarray] = getattr(model_pipeline, "classes_", None)
+        raw_labels = metadata.get("class_labels")
+        self.class_labels: Optional[List[str]] = [str(c) for c in raw_labels] if isinstance(raw_labels, list) and raw_labels else None
         self.loaded_at: str = datetime.now(timezone.utc).isoformat()
 
         # Introspect preprocessor column types & categories
@@ -112,7 +113,9 @@ class ModelContainer:
                 str_cols = [str(c) for c in cols] if isinstance(cols, (list, tuple, set)) else []
                 if name in ("numeric", "num"):
                     self.numeric_columns.extend(str_cols)
-                elif name in ("categorical", "cat", "boolean") or "cat" in str(name).lower():
+                elif name == "boolean":
+                    self.boolean_columns.extend(str_cols)
+                elif name in ("categorical", "cat") or "cat" in str(name).lower():
                     self.categorical_columns.extend(str_cols)
                     encoder = None
                     if hasattr(trans, "named_steps"):
@@ -126,8 +129,6 @@ class ModelContainer:
                     if encoder and hasattr(encoder, "categories_"):
                         for c, cats in zip(str_cols, encoder.categories_):
                             self.categories_map[c] = [str(x) for x in cats]
-                elif name == "boolean":
-                    self.boolean_columns.extend(str_cols)
 
 
 class ValidationResult:
@@ -151,9 +152,10 @@ class ValidationResult:
 
 
 # ---------------------------------------------------------------------------
-# Global In-Memory Model Cache & Locks
+# Global In-Memory Model Cache & Locks (bounded LRU)
 # ---------------------------------------------------------------------------
-_MODEL_CACHE: Dict[str, ModelContainer] = {}
+_MAX_CACHED_MODELS = 16
+_MODEL_CACHE: OrderedDict[str, ModelContainer] = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 
 
@@ -198,9 +200,10 @@ def load_model(
         filters_str = f"algorithm='{algorithm}', dataset_id='{dataset_id}'" if (algorithm or dataset_id) else "any"
         raise ModelNotFoundError(f"No active or registered model found for {filters_str}.")
 
-    # 2. Check in-memory cache
+    # 2. Check in-memory cache (LRU touch)
     with _CACHE_LOCK:
         if resolved_id in _MODEL_CACHE:
+            _MODEL_CACHE.move_to_end(resolved_id)
             return _MODEL_CACHE[resolved_id]
 
     # 3. Cache miss — load from disk via metadata and artifact manager
@@ -258,6 +261,9 @@ def load_model(
 
     with _CACHE_LOCK:
         _MODEL_CACHE[resolved_id] = container
+        _MODEL_CACHE.move_to_end(resolved_id)
+        while len(_MODEL_CACHE) > _MAX_CACHED_MODELS:
+            _MODEL_CACHE.popitem(last=False)
 
     record_model_load(resolved_id)
     logger.info("Successfully loaded and cached model %s (algo=%s)", resolved_id, container.algorithm)
@@ -327,8 +333,7 @@ def preprocess_input(
     else:
         df = pd.DataFrame(data)
 
-    # Reorder or select expected feature columns
-    existing_cols = [c for c in feature_columns if c in df.columns]
+    # Identify missing expected feature columns
     missing_cols = [c for c in feature_columns if c not in df.columns]
 
     # Initialize missing columns with NaN
@@ -372,22 +377,30 @@ def validate_input(
             continue
 
         s = cleaned_df[col]
-        is_num = col in num_cols or (not cat_cols and col not in bool_cols and pd.api.types.is_numeric_dtype(s))
+        if col in bool_cols:
+            # Boolean: convert truthy/falsy before numeric checks
+            cleaned_df[col] = s.apply(
+                lambda v: 0 if pd.isna(v) or v is None else (1 if str(v).strip().lower() in ("1", "1.0", "true", "yes", "y") else 0)
+            )
+            continue
+
+        is_num = col in num_cols or (not cat_cols and pd.api.types.is_numeric_dtype(s))
 
         if is_num:
             # Coerce to float64 — required for scikit-learn SimpleImputer compatibility
-            s_numeric = pd.to_numeric(s, errors="coerce").astype("float64")
+            s_numeric = pd.Series(
+                pd.to_numeric(s, errors="coerce"),
+                index=cleaned_df.index,
+                dtype="float64",
+            )
             inf_mask = np.isinf(s_numeric)
             if inf_mask.any():
                 warnings.append(f"Column '{col}' contains infinite values replaced with NaN.")
                 s_numeric.loc[inf_mask] = np.nan
             cleaned_df[col] = s_numeric
-        elif col in bool_cols:
-            # Boolean: convert truthy/falsy
-            cleaned_df[col] = s.apply(lambda v: 1 if str(v).lower() in ("1", "true", "yes", "y") else 0)
         else:
-            # Categorical or free-text: preserve as string
-            cleaned_df[col] = s.apply(lambda v: "" if pd.isna(v) or v is None else str(v).strip())
+            # Categorical or free-text: preserve missing as NaN so pipeline SimpleImputer handles it
+            cleaned_df[col] = s.apply(lambda v: np.nan if pd.isna(v) or v is None else str(v).strip())
 
     is_valid = len(errors) == 0
     return ValidationResult(
@@ -409,6 +422,7 @@ def postprocess_prediction(
     probas: Optional[np.ndarray] = None,
     problem_type: str = "BinaryClassification",
     class_names: Optional[Sequence[Any]] = None,
+    decode_label_indices: bool = False,
 ) -> List[Dict[str, Any]]:
     """Format raw scikit-learn model outputs into clean prediction dictionaries.
 
@@ -423,9 +437,13 @@ def postprocess_prediction(
     for i in range(len(predictions)):
         raw_pred = predictions[i]
 
-        # Format label/value
+        # Format label/value (decode LabelEncoder ints back to original class labels when stored)
         if is_classification:
-            pred_val = str(raw_pred)
+            if decode_label_indices and class_names is not None and isinstance(raw_pred, (int, np.integer)):
+                idx = int(raw_pred)
+                pred_val = str(class_names[idx]) if 0 <= idx < len(class_names) else str(raw_pred)
+            else:
+                pred_val = str(raw_pred)
         else:
             try:
                 pred_val = round(float(raw_pred), 6)
@@ -553,11 +571,17 @@ def predict(
                     logger.warning("predict_proba failed for %s: %s", container.model_id, exc)
 
         # 6. Postprocess
+        resolved_class_names: Optional[Sequence[Any]] = (
+            container.class_labels
+            if container.class_labels is not None
+            else (list(container.classes_) if container.classes_ is not None else None)
+        )
         formatted_preds = postprocess_prediction(
             preds,
             probas=probas,
             problem_type=container.problem_type,
-            class_names=list(container.classes_) if container.classes_ is not None else None,
+            class_names=resolved_class_names,
+            decode_label_indices=container.class_labels is not None,
         )
 
         latency_ms = round((time.monotonic() - t0) * 1000.0, 3)
@@ -734,12 +758,24 @@ def predict_batch(
     # Use optimal chunk size (e.g. 10,000) for high-speed vectorized throughput
     chunk_size = max(1000, min(25000, batch_size))
 
+    resolved_class_names: Optional[Sequence[Any]] = (
+        container.class_labels
+        if container.class_labels is not None
+        else (list(container.classes_) if container.classes_ is not None else None)
+    )
+
     # Process in chunks of chunk_size
     for start_idx in range(0, total_samples, chunk_size):
         end_idx = min(start_idx + chunk_size, total_samples)
         chunk_df = df_input.iloc[start_idx:end_idx].copy()
+        chunk_aligned = preprocess_input(chunk_df, container.feature_columns)
 
-        val_res = validate_input(chunk_df, container.feature_columns, container=container)
+        val_res = validate_input(chunk_aligned, container.feature_columns, container=container)
+        if not val_res.is_valid:
+            raise InferenceValidationError(
+                f"Batch feature validation failed: {'; '.join(val_res.errors)}",
+                details={"missing_columns": val_res.missing_columns, "errors": val_res.errors},
+            )
         X_chunk = val_res.cleaned_df
 
         chunk_preds = container.pipeline.predict(X_chunk)
@@ -758,7 +794,8 @@ def predict_batch(
             chunk_preds,
             probas=chunk_probas,
             problem_type=container.problem_type,
-            class_names=list(container.classes_) if container.classes_ is not None else None,
+            class_names=resolved_class_names,
+            decode_label_indices=container.class_labels is not None,
         )
 
         # Retain top 100 rows only for API response preview (prevents 1M-dict heap exhaustion)
@@ -774,7 +811,7 @@ def predict_batch(
                 total_confidence_sum += float(conf)
                 confidence_count += 1
 
-        # Stream write directly to CSV
+        # Stream write directly to CSV (neutralize formula-injection prefixes on string cells)
         if save_csv and csv_path:
             chunk_df["prediction"] = chunk_predictions
             chunk_confidences = [item.get("confidence") for item in chunk_formatted]
@@ -784,6 +821,15 @@ def predict_batch(
                     index=chunk_df.index,
                     dtype=float,
                 )
+            for export_col in chunk_df.columns:
+                if chunk_df[export_col].dtype == object:
+                    chunk_df[export_col] = chunk_df[export_col].apply(
+                        lambda v: (
+                            f"'{v}"
+                            if isinstance(v, str) and len(v) > 0 and v[0] in ("=", "+", "-", "@", "\t", "\r")
+                            else v
+                        )
+                    )
             chunk_df.to_csv(
                 csv_path,
                 mode="a" if start_idx > 0 else "w",

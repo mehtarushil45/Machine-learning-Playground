@@ -158,7 +158,7 @@ export function extractExecutionMetrics(outputLines: string[]): ExtractedMetrics
  */
 export function compareWithChampion(
   currentMetrics: Record<string, number>,
-  championMetrics?: Record<string, any> | null
+  championMetrics?: Record<string, unknown> | null
 ): MetricComparison | null {
   if (!championMetrics) return null;
 

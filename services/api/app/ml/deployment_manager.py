@@ -4,8 +4,6 @@ Manages live model deployment endpoints, API key authentication, rate limits, re
 and generates cURL, Python, JavaScript SDK snippets & HTML/JS embeddable web widgets.
 """
 from __future__ import annotations
-import logging
-logger = logging.getLogger(__name__)
 
 import html as _html
 import json
@@ -14,16 +12,48 @@ import os
 import secrets
 import time
 import uuid
+import uuid as _uuid_mod
 from datetime import datetime, timezone
-from threading import Lock
+from threading import RLock
+import threading as _threading
 from typing import Any, Dict, List, Optional
 
+from app.core.atomic_io import atomic_write_json
 from app.core.security import (
     hash_api_key,
     mask_api_key,
     resolve_safe_path,
     validate_safe_id,
     verify_api_key,
+)
+from app.ml.deployment_registry import (
+    get_state_history,
+    get_v6a_deployment,
+    list_active_v6a,
+    list_v6a_deployments,
+    register_v6a_deployment,
+    update_deployment_state,
+)
+from app.ml.deployment_state_machine import (
+    POLICY_BLOCK,
+    POLICY_WARN,
+    check_governance_state_deployable,
+    evaluate_deployment_policy,
+    make_deployment_event,
+    validate_transition,
+)
+from app.ml.deployment_strategies import (
+    STRATEGY_NAMES,
+    advance_canary,
+    build_strategy_config,
+    get_rollback_target,
+)
+from app.ml.endpoint_manager import (
+    deprecate_endpoint,
+    get_endpoint,
+    get_endpoint_by_deployment,
+    register_endpoint,
+    update_endpoint_status,
 )
 from app.ml.inference_engine import load_model, predict
 from app.schemas.deployment import (
@@ -39,7 +69,7 @@ _DEPLOYMENTS_ROOT = os.path.abspath(os.path.join(".", "uploads", "deployments"))
 _INDEX_PATH = os.path.join(_DEPLOYMENTS_ROOT, "index.json")
 
 _DEPLOYMENTS_CACHE: Dict[str, Dict[str, Any]] = {}
-_CACHE_LOCK = Lock()
+_CACHE_LOCK = RLock()
 
 
 def _ensure_dir() -> None:
@@ -60,11 +90,8 @@ def _load_index() -> None:
 
 def _save_index() -> None:
     _ensure_dir()
-    tmp_path = _INDEX_PATH + ".tmp"
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(_DEPLOYMENTS_CACHE, fh, indent=2, default=str)
-        os.replace(tmp_path, _INDEX_PATH)
+        atomic_write_json(_INDEX_PATH, _DEPLOYMENTS_CACHE, lock=_CACHE_LOCK)
     except Exception as exc:
         logger.error("Failed to save deployments index: %s", exc)
 
@@ -288,45 +315,6 @@ document.getElementById('ml-widget-form').addEventListener('submit', async (e) =
 # After V6A verification is complete, Phase 5 routes will be soft-deprecated
 # and V6A routes promoted as the primary deployment API.
 # ===========================================================================
-
-import uuid as _uuid_mod  # local re-alias to avoid shadowing the module-level import
-
-from app.ml.deployment_registry import (
-    register_v6a_deployment,
-    update_deployment_state,
-    get_v6a_deployment,
-    list_v6a_deployments,
-    list_active_v6a,
-    get_state_history,
-)
-from app.ml.deployment_state_machine import (
-    validate_transition,
-    get_valid_transitions,
-    make_deployment_event,
-    event_type_for_state,
-    evaluate_deployment_policy,
-    check_governance_state_deployable,
-    POLICY_BLOCK,
-    POLICY_WARN,
-    POLICY_ALLOW,
-    
-)
-from app.ml.deployment_strategies import (
-    build_strategy_config,
-    validate_strategy_config,
-    get_rollback_target,
-    get_strategy_summary,
-    advance_canary,
-    STRATEGY_NAMES,
-)
-from app.ml.endpoint_manager import (
-    register_endpoint,
-    update_endpoint_status,
-    get_endpoint,
-    get_endpoint_by_deployment,
-    list_endpoints as list_ep,
-    deprecate_endpoint,
-)
 
 _v6a_logger = logging.getLogger("apex_ml.deployment_manager.v6a")
 
@@ -561,21 +549,19 @@ def create_v6a_deployment(
             "reason": f"Endpoint {ep_id} registered.",
         },
     )
-    # Patch endpoint_id into stored metadata directly
+    # Patch endpoint_id into stored metadata under registry lock
     import app.ml.deployment_registry as _dreg  # noqa: PLC0415
     safe_dep_id = validate_safe_id(dep_id, "deployment_id", raise_http=False)
     meta_path = str(resolve_safe_path(_dreg._V6A_ROOT, safe_dep_id, "metadata.json", raise_http=False))
-    if os.path.exists(meta_path):
-        try:
-            with open(meta_path, "r", encoding="utf-8") as _fh:
-                _stored = json.load(_fh)
-            _stored["endpoint_id"] = ep_id
-            _tmp = meta_path + ".tmp"
-            with open(_tmp, "w", encoding="utf-8") as _fh:
-                json.dump(_stored, _fh, indent=2, default=str)
-            os.replace(_tmp, meta_path)
-        except Exception as _exc:
-            _v6a_logger.warning("Could not patch endpoint_id: %s", _exc)
+    with _dreg._REGISTRY_LOCK:
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as _fh:
+                    _stored = json.load(_fh)
+                _stored["endpoint_id"] = ep_id
+                atomic_write_json(meta_path, _stored)
+            except Exception as _exc:
+                _v6a_logger.warning("Could not patch endpoint_id: %s", _exc)
 
     _v6a_logger.info(
         "V6A deployment created: dep_id=%s model_id=%s strategy=%s policy=%s",
@@ -814,6 +800,19 @@ def scale_v6a(
             new_config = record_rolling_batch(dep_config, int(cfg["batch_updated"]))
     except Exception as _exc:
         _v6a_logger.warning("Strategy config update during scale failed: %s", _exc)
+        validate_transition("SCALING", "FAILED")
+        ev_fail = make_deployment_event(
+            "FAILED", "SCALING", "FAILED", performed_by,
+            reason=f"Scaling strategy error: {_exc}",
+        )
+        update_deployment_state(deployment_id, "FAILED", ev_fail)
+        try:
+            ep_id = record.get("endpoint_id")
+            if ep_id:
+                update_endpoint_status(ep_id, "INACTIVE")
+        except Exception:
+            pass
+        raise ValueError(f"Scaling failed: {_exc}") from _exc
 
     # Persist updated strategy config
     _patch_deployment_config(deployment_id, new_config)
@@ -1013,6 +1012,14 @@ def rollback_v6a(
     except Exception as _exc:
         _v6a_logger.warning("Endpoint INACTIVE update failed (non-blocking): %s", _exc)
 
+    # Update deployment model_id to the rollback target before marking ROLLED_BACK
+    try:
+        from app.ml.model_registry import get_model_by_id  # noqa: PLC0415
+        target_meta = get_model_by_id(resolved_target) or {}
+    except Exception:
+        target_meta = {}
+    _patch_deployment_model(deployment_id, resolved_target, target_meta)
+
     ev = make_deployment_event("ROLLED_BACK", current, "ROLLED_BACK", performed_by, reason)
     update_deployment_state(deployment_id, "ROLLED_BACK", ev)
 
@@ -1109,21 +1116,19 @@ def get_v6a_endpoint(deployment_id: str) -> Optional[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def _patch_deployment_config(deployment_id: str, new_config: Dict[str, Any]) -> None:
-    """Patch deployment_configuration in metadata.json (non-atomic, best-effort)."""
+    """Atomically patch deployment_configuration in metadata.json."""
     try:
         import app.ml.deployment_registry as _dreg  # noqa: PLC0415
         safe_dep_id = validate_safe_id(deployment_id, "deployment_id", raise_http=False)
         meta_path = str(resolve_safe_path(_dreg._V6A_ROOT, safe_dep_id, "metadata.json", raise_http=False))
-        if not os.path.exists(meta_path):
-            return
-        with open(meta_path, "r", encoding="utf-8") as _fh:
-            _m = json.load(_fh)
-        _m["deployment_configuration"] = new_config
-        _m["updated_at"] = datetime.now(timezone.utc).isoformat()
-        _tmp = meta_path + ".tmp"
-        with open(_tmp, "w", encoding="utf-8") as _fh:
-            json.dump(_m, _fh, indent=2, default=str)
-        os.replace(_tmp, meta_path)
+        with _dreg._REGISTRY_LOCK:
+            if not os.path.exists(meta_path):
+                return
+            with open(meta_path, "r", encoding="utf-8") as _fh:
+                _m = json.load(_fh)
+            _m["deployment_configuration"] = new_config
+            _m["updated_at"] = datetime.now(timezone.utc).isoformat()
+            atomic_write_json(meta_path, _m)
     except Exception as _exc:
         _v6a_logger.warning("_patch_deployment_config failed: %s", _exc)
 
@@ -1133,26 +1138,28 @@ def _patch_deployment_model(
     new_model_id: str,
     new_model_meta: Dict[str, Any],
 ) -> None:
-    """Update model_id / model_version in metadata.json after champion swap."""
+    """Atomically update model_id / model_version in metadata.json and index.json."""
     try:
         import app.ml.deployment_registry as _dreg  # noqa: PLC0415
         safe_dep_id = validate_safe_id(deployment_id, "deployment_id", raise_http=False)
         meta_path = str(resolve_safe_path(_dreg._V6A_ROOT, safe_dep_id, "metadata.json", raise_http=False))
-        if not os.path.exists(meta_path):
-            return
-        with open(meta_path, "r", encoding="utf-8") as _fh:
-            _m = json.load(_fh)
-        _m["model_id"]      = new_model_id
-        _m["model_version"] = (
-            new_model_meta.get("version")
-            or new_model_meta.get("semantic_version")
-            or "unknown"
-        )
-        _m["updated_at"] = datetime.now(timezone.utc).isoformat()
-        _tmp = meta_path + ".tmp"
-        with open(_tmp, "w", encoding="utf-8") as _fh:
-            json.dump(_m, _fh, indent=2, default=str)
-        os.replace(_tmp, meta_path)
+        with _dreg._REGISTRY_LOCK:
+            if not os.path.exists(meta_path):
+                return
+            with open(meta_path, "r", encoding="utf-8") as _fh:
+                _m = json.load(_fh)
+            _m["model_id"]      = new_model_id
+            _m["model_version"] = (
+                new_model_meta.get("version")
+                or new_model_meta.get("semantic_version")
+                or _m.get("model_version")
+                or "unknown"
+            )
+            _m["updated_at"] = datetime.now(timezone.utc).isoformat()
+            atomic_write_json(meta_path, _m)
+            index = _dreg._read_json(_dreg._INDEX_PATH, default={})
+            index[deployment_id] = _dreg._summary(_m)
+            atomic_write_json(_dreg._INDEX_PATH, index)
     except Exception as _exc:
         _v6a_logger.warning("_patch_deployment_model failed: %s", _exc)
 
@@ -1163,8 +1170,6 @@ def _patch_deployment_model(
 # Called non-blockingly from create_v6a_deployment.
 # MUST NOT raise. MUST NOT block. Monitoring is optional and advisory.
 # ============================================================================
-
-import threading as _threading
 
 
 def _notify_v6b_deployment_created(

@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { X, Plus, Copy, Check, ShieldCheck } from 'lucide-react';
-import { ClassroomService, type ClassroomCreateEnhanced } from '../../services/api';
+import { ClassroomService, type ClassroomCreateEnhanced, type ClassroomSummary } from '../../services/api';
+import { extractErrorMessage } from '../../utils/errorUtils';
 
 interface CreateClassroomModalProps {
   onClose: () => void;
-  onCreated: (classroom: any) => void;
+  onCreated: (classroom: ClassroomSummary) => void;
   onOpenProjector?: (code: string, name: string, courseId?: string) => void;
   onShowToast?: (title: string, description?: string, type?: 'success' | 'info' | 'error') => void;
 }
@@ -62,17 +63,17 @@ export const CreateClassroomModal: React.FC<CreateClassroomModalProps> = ({
       setCreatedResult({
         id: res.id,
         name: res.name,
-        course_id: res.course_id,
-        join_code: res.join_code,
+        course_id: res.course_id ?? undefined,
+        join_code: res.join_code ?? '',
       });
       onCreated(res);
       onShowToast?.(
         'Classroom Created',
-        `Classroom "${res.name}" created with join code ${res.join_code}.`,
+        `Classroom "${res.name}" created with join code ${res.join_code ?? ''}.`,
         'success'
       );
-    } catch (err: any) {
-      onShowToast?.('Creation Failed', err.message || 'Could not create classroom.', 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Creation Failed', extractErrorMessage(err, 'Could not create classroom.'), 'error');
     } finally {
       setIsSubmitting(false);
     }

@@ -1,6 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { X, KeyRound, ArrowRight, Clock, ShieldAlert } from 'lucide-react';
 import { ClassroomService, type JoinPreviewResponse } from '../../services/api';
+import { normalizeCodeInput } from './classroomUtils';
+import { extractErrorMessage } from '../../utils/errorUtils';
 
 interface JoinClassroomModalProps {
   initialCode?: string;
@@ -8,18 +10,6 @@ interface JoinClassroomModalProps {
   onJoined: (classroomId: string, status: string) => void;
   onShowToast?: (title: string, description?: string, type?: 'success' | 'info' | 'error') => void;
 }
-
-export const normalizeCodeInput = (raw: string): string => {
-  if (!raw) return '';
-  let s = raw.trim().toUpperCase().replace(/[\s\-]/g, '');
-  const lookalikes: Record<string, string> = {
-    'А': 'A', 'В': 'B', 'С': 'C', 'Е': 'E', 'Н': 'H', 'К': 'K', 'М': 'M',
-    'О': 'O', 'Р': 'P', 'Т': 'T', 'Х': 'X', 'У': 'Y',
-    '０': '0', '１': '1', '２': '2', '３': '3', '４': '4',
-    '５': '5', '６': '6', '７': '7', '８': '8', '９': '9',
-  };
-  return s.split('').map((c) => lookalikes[c] || c).join('');
-};
 
 export const JoinClassroomModal: React.FC<JoinClassroomModalProps> = ({
   initialCode = '',
@@ -34,14 +24,7 @@ export const JoinClassroomModal: React.FC<JoinClassroomModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [waitingApproval, setWaitingApproval] = useState(false);
 
-  // Auto-preview if initialCode is provided and 6 chars
-  useEffect(() => {
-    if (initialCode && normalizeCodeInput(initialCode).length === 6) {
-      handleLookup(normalizeCodeInput(initialCode));
-    }
-  }, [initialCode]);
-
-  const handleLookup = async (targetCode: string) => {
+  const handleLookup = useCallback(async (targetCode: string) => {
     const clean = normalizeCodeInput(targetCode);
     if (clean.length < 6) {
       setErrorMsg('Please enter a 6-character join code.');
@@ -53,12 +36,25 @@ export const JoinClassroomModal: React.FC<JoinClassroomModalProps> = ({
     try {
       const res = await ClassroomService.previewJoinCode(clean);
       setPreview(res);
-    } catch (err: any) {
-      setErrorMsg(err.message || "Code not valid or the classroom isn't accepting students");
+    } catch (err: unknown) {
+      setErrorMsg(extractErrorMessage(err, "Code not valid or the classroom isn't accepting students"));
     } finally {
       setIsLoadingPreview(false);
     }
-  };
+  }, []);
+
+  // Auto-preview if initialCode is provided and 6 chars
+  useEffect(() => {
+    const clean = normalizeCodeInput(initialCode);
+    if (!initialCode || clean.length !== 6) return;
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) void handleLookup(clean);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialCode, handleLookup]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const cleaned = normalizeCodeInput(e.target.value);
@@ -84,8 +80,8 @@ export const JoinClassroomModal: React.FC<JoinClassroomModalProps> = ({
         onShowToast?.('Classroom Joined', res.message, 'success');
         onJoined(res.classroom_id, res.status);
       }
-    } catch (err: any) {
-      setErrorMsg(err.message || "Code not valid or the classroom isn't accepting students");
+    } catch (err: unknown) {
+      setErrorMsg(extractErrorMessage(err, "Code not valid or the classroom isn't accepting students"));
     } finally {
       setIsJoining(false);
     }

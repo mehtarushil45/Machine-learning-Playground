@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
@@ -12,7 +12,6 @@ from sklearn.datasets import make_classification, make_regression
 
 from app.ml.recommendation_cache import (
     compute_recommendation_cache_key,
-    normalize_cache_payload,
 )
 from app.ml.recommendation_engine import (
     RecommendationConfig,

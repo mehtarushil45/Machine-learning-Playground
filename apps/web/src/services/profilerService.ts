@@ -73,14 +73,12 @@ export function computeClientProfile(dataset: Dataset): DatasetProfile {
     }
 
     const isNumeric = numVals.length > 0 && numVals.length === nonMissing.length
-    const colNameLower = colName.toLowerCase()
+    const colNameLower = colName.toLowerCase().trim()
+    const isIdentifierName = /^(?:id|uuid|guid|pk|row_id|record_id|user_id|customer_id|client_id|account_id|order_id|transaction_id|student_id)$|(?:^|_)(?:id|uuid|guid|pk)$/.test(colNameLower)
 
     let type: string = 'text'
     if (isNumeric) {
-      if (
-        (colNameLower.includes('id') || colNameLower.endsWith('_pk')) &&
-        uniqueValues.length === nonMissing.length
-      ) {
+      if (isIdentifierName && uniqueValues.length === nonMissing.length) {
         type = 'identifier'
       } else {
         type = 'numeric'
@@ -89,10 +87,7 @@ export function computeClientProfile(dataset: Dataset): DatasetProfile {
       type = 'boolean'
     } else if (isAllDate && nonMissing.length > 0) {
       type = 'datetime'
-    } else if (
-      (colNameLower.includes('id') || colNameLower.includes('uuid')) &&
-      uniqueValues.length === nonMissing.length
-    ) {
+    } else if (isIdentifierName && uniqueValues.length === nonMissing.length) {
       type = 'identifier'
     } else if (uniqueValues.length <= 50 || uniqueValues.length / (nonMissing.length || 1) <= 0.5) {
       type = 'categorical'
@@ -102,9 +97,15 @@ export function computeClientProfile(dataset: Dataset): DatasetProfile {
     const statistics: ColumnProfile['statistics'] = {}
 
     if (type === 'numeric' && numVals.length > 0) {
-      const min = Math.min(...numVals)
-      const max = Math.max(...numVals)
-      const mean = numVals.reduce((a, b) => a + b, 0) / numVals.length
+      let min = numVals[0]
+      let max = numVals[0]
+      let sum = 0
+      for (const v of numVals) {
+        if (v < min) min = v
+        if (v > max) max = v
+        sum += v
+      }
+      const mean = sum / numVals.length
       const sorted = [...numVals].sort((a, b) => a - b)
       const median =
         sorted.length % 2 === 1
@@ -190,25 +191,32 @@ export function computeClientProfile(dataset: Dataset): DatasetProfile {
   const numericArrays: Record<string, number[]> = {}
   for (const name of numericNames) {
     numericArrays[name] = dataset.rows.map((r) => {
-      const v = Number(r[name])
-      return isNaN(v) ? 0 : v
+      const raw = r[name]
+      if (raw === null || raw === undefined || raw === '') return NaN
+      const v = Number(raw)
+      return Number.isFinite(v) ? v : NaN
     })
   }
 
   function computeCorrelation(x: number[], y: number[]): number {
-    const n = Math.min(x.length, y.length)
-    if (n < 2) return 0
+    const len = Math.min(x.length, y.length)
+    let n = 0
     let sumX = 0, sumY = 0, sumX2 = 0, sumY2 = 0, sumXY = 0
-    for (let i = 0; i < n; i++) {
-      sumX += x[i]
-      sumY += y[i]
-      sumX2 += x[i] * x[i]
-      sumY2 += y[i] * y[i]
-      sumXY += x[i] * y[i]
+    for (let i = 0; i < len; i++) {
+      const xi = x[i]
+      const yi = y[i]
+      if (!Number.isFinite(xi) || !Number.isFinite(yi)) continue
+      n++
+      sumX += xi
+      sumY += yi
+      sumX2 += xi * xi
+      sumY2 += yi * yi
+      sumXY += xi * yi
     }
+    if (n < 2) return 0
     const numerator = n * sumXY - sumX * sumY
     const denom = Math.sqrt((n * sumX2 - sumX * sumX) * (n * sumY2 - sumY * sumY))
-    if (!denom || isNaN(denom)) return 0
+    if (!denom || !Number.isFinite(denom)) return 0
     return Math.abs(numerator / denom)
   }
 

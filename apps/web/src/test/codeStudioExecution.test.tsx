@@ -3,7 +3,7 @@ import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ProjectProvider, useProject } from '../providers/ProjectContext';
 import { ViewAsCodeStudio } from '../features/pipelines/ViewAsCodeStudio';
-import { CodeExecutionService } from '../services/api';
+import { CodeExecutionService, type ExecuteResponse } from '../services/api';
 import { parseAnsi, renderAnsiLine } from '../utils/ansiParser';
 
 vi.mock('../services/api', () => ({
@@ -156,7 +156,7 @@ describe('Phase 3: Execution Sandbox & Output Streaming Integration', () => {
 
   class MockEventSource {
     url: string;
-    onmessage: ((event: any) => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
     onerror: (() => void) | null = null;
     close = vi.fn();
 
@@ -171,16 +171,20 @@ describe('Phase 3: Execution Sandbox & Output Streaming Integration', () => {
     vi.clearAllMocks();
     createdEventSources = [];
 
-    (global as any).EventSource = MockEventSource;
-    (window as any).EventSource = MockEventSource;
+    const winWithEs = window as unknown as { EventSource: typeof MockEventSource };
+    const globalWithEs = globalThis as unknown as { EventSource: typeof MockEventSource };
+    globalWithEs.EventSource = MockEventSource;
+    winWithEs.EventSource = MockEventSource;
   });
 
   it('handles queued execution state and renders queue badge', async () => {
-    (CodeExecutionService.execute as any).mockResolvedValueOnce({
+    vi.mocked(CodeExecutionService.execute).mockResolvedValueOnce({
       exec_id: 'exec-queued-123',
       status: 'queued',
+      filename: 'train.py',
+      dataset_id: null,
       queue_position: 3,
-    });
+    } satisfies ExecuteResponse);
 
     render(
       <ProjectProvider>
@@ -203,11 +207,13 @@ describe('Phase 3: Execution Sandbox & Output Streaming Integration', () => {
   }, 15000);
 
   it('renders interactive jumpable traceback lines and centers cursor when clicked', async () => {
-    (CodeExecutionService.execute as any).mockResolvedValueOnce({
+    vi.mocked(CodeExecutionService.execute).mockResolvedValueOnce({
       exec_id: 'exec-tb-123',
       status: 'running',
+      filename: 'train.py',
+      dataset_id: null,
       queue_position: null,
-    });
+    } satisfies ExecuteResponse);
 
     render(
       <ProjectProvider>
@@ -267,10 +273,12 @@ describe('Phase 3: Execution Sandbox & Output Streaming Integration', () => {
   });
 
   it('renders timeout and out_of_memory exit codes honestly', async () => {
-    (CodeExecutionService.execute as any).mockResolvedValueOnce({
+    vi.mocked(CodeExecutionService.execute).mockResolvedValueOnce({
       exec_id: 'exec-oom-123',
       status: 'running',
-    });
+      filename: 'train.py',
+      dataset_id: null,
+    } satisfies ExecuteResponse);
 
     render(
       <ProjectProvider>
@@ -310,10 +318,12 @@ describe('Phase 3: Execution Sandbox & Output Streaming Integration', () => {
   });
 
   it('renders output truncation warning banner and download output link', async () => {
-    (CodeExecutionService.execute as any).mockResolvedValueOnce({
+    vi.mocked(CodeExecutionService.execute).mockResolvedValueOnce({
       exec_id: 'exec-trunc-123',
       status: 'running',
-    });
+      filename: 'train.py',
+      dataset_id: null,
+    } satisfies ExecuteResponse);
 
     render(
       <ProjectProvider>
@@ -358,7 +368,7 @@ describe('Phase 3: Execution Sandbox & Output Streaming Integration', () => {
   });
 
   it('reports honest failure without fabricating exit code when execution service is 404', async () => {
-    (CodeExecutionService.execute as any).mockRejectedValueOnce({
+    vi.mocked(CodeExecutionService.execute).mockRejectedValueOnce({
       status: 404,
       message: 'Not Found',
     });

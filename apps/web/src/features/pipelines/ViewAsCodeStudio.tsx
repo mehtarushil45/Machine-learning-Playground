@@ -26,11 +26,14 @@ import {
 } from 'lucide-react';
 import { renderAnsiLine } from '../../utils/ansiParser';
 import { useProject } from '../../providers/ProjectContext';
-import { PipelineService, type CodeStepExplanation, type PipelineDAG, CodeExecutionService, CopilotApiService, type WorkspaceFileItem, LearningService } from '../../services/api';
+import { PipelineService, type CodeStepExplanation, type PipelineDAG, CodeExecutionService, CopilotApiService, type WorkspaceFileItem, LearningService, type ExecutionResult } from '../../services/api';
+import { extractErrorMessage } from '../../utils/errorUtils';
+import type { Dataset } from '../../types/dataset';
+import type { ActiveTrainingConfiguration } from '../../providers/ProjectContext';
 import { LocalDeploymentService } from '../../services/localDeploymentService';
 import { AuthExpiredError, ApiTimeoutError } from '../../services/apiClient';
 import { AICopilotDrawer } from '../../components/shared/AICopilotDrawer';
-import { isColumnIdentifier } from '../../components/shared/FeatureTargetSelector';
+import { isColumnIdentifier } from '../../utils/columnUtils';
 import { MonacoCodeStudioEditor } from './MonacoCodeStudioEditor';
 import { RegenerateDiffModal } from './RegenerateDiffModal';
 import { PipelineGuardianModal } from './PipelineGuardianModal';
@@ -40,6 +43,28 @@ import { PanelLearningCollapsible, HeadsUpCardsContainer, useLearning } from '..
 import { ML_SNIPPETS, type MLSnippetDefinition } from './mlCodeIntelligence';
 import type { JobEntity } from '../../types/job';
 import { extractExecutionMetrics } from '../../utils/metricExtractor';
+
+type ExecutionStatus = 'idle' | 'queued' | 'running' | 'completed' | 'failed' | 'stopped' | 'cancelled' | 'timed_out' | 'out_of_memory';
+type ColumnLike = string | { name: string; type?: string };
+
+const VALID_EXEC_STATUSES = new Set<ExecutionStatus>([
+  'idle',
+  'queued',
+  'running',
+  'completed',
+  'failed',
+  'stopped',
+  'cancelled',
+  'timed_out',
+  'out_of_memory',
+]);
+
+function toExecutionStatus(status: string | undefined): ExecutionStatus {
+  if (status && VALID_EXEC_STATUSES.has(status as ExecutionStatus)) {
+    return status as ExecutionStatus;
+  }
+  return 'completed';
+}
 
 /* ── BB Brand Tokens & High-Contrast Design Tokens ────────────────────── */
 const BB = {
@@ -122,7 +147,6 @@ function ExperimentExplorer({
   modifiedFileNames,
   generatedFileNames,
   onSelectFile,
-  onNewFile: _onNewFile,
   onDeleteFile,
   onPendingNameChange,
   onPendingNameCommit,
@@ -494,9 +518,7 @@ export function ViewAsCodeStudio({
 
   /* ── Code Execution State ────────────────────────────────────────── */
   const [execId, setExecId] = useState<string | null>(null);
-  const [execStatus, setExecStatus] = useState<
-    'idle' | 'queued' | 'running' | 'completed' | 'failed' | 'stopped' | 'cancelled' | 'timed_out' | 'out_of_memory'
-  >('idle');
+  const [execStatus, setExecStatus] = useState<ExecutionStatus>('idle');
   const [queuePosition, setQueuePosition] = useState<number | null>(null);
   const [isOutputTruncated, setIsOutputTruncated] = useState<boolean>(false);
   const [outputLines, setOutputLines] = useState<string[]>([]);
@@ -542,7 +564,9 @@ export function ViewAsCodeStudio({
   const canonicalCvFolds = trainingConfig?.cv_folds ?? 5;
   const trainRatio = trainingConfig?.train_test_split ?? 0.8;
   const testRatio = Math.round((1 - trainRatio) * 100) / 100;
-  const inferredTaskType = (dataset as any)?.inferredTaskType || (trainingConfig as any)?.task_type;
+  const inferredTaskType =
+    (dataset as (Dataset & { inferredTaskType?: string }) | null)?.inferredTaskType ||
+    (trainingConfig as (ActiveTrainingConfiguration & { task_type?: string }) | null)?.task_type;
 
   const currentFile = activeExperimentFile || openTabs[0] || 'pipeline_generated.py';
   const effectiveTabs = openTabs.length > 0 ? openTabs : [currentFile];
@@ -652,15 +676,38 @@ export function ViewAsCodeStudio({
     return () => {
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
+      if (pollIntervalRef.current) {
+        clearInterval(pollIntervalRef.current);
+        pollIntervalRef.current = null;
       }
       if (webSocketRef.current) {
         webSocketRef.current.close();
+        webSocketRef.current = null;
       }
       if (autosaveTimerRef.current) {
         clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
       }
     };
   }, []);
+
+  // Listen for retrain context dispatched from DriftMonitoringPanel
+  useEffect(() => {
+    const handleDriftRetrain = (e: Event) => {
+      const detail = (e as CustomEvent<{ primary_feature?: string; severity?: string }>)?.detail;
+      if (detail) {
+        onShowToast?.(
+          'Drift Context Received',
+          `Retrain target focus: ${detail.primary_feature || 'features'} (${detail.severity || 'DRIFT'}). Load fresh production data before running.`,
+          'info'
+        );
+      }
+    };
+    window.addEventListener('ml-drift-retrain-trigger', handleDriftRetrain);
+    return () => window.removeEventListener('ml-drift-retrain-trigger', handleDriftRetrain);
+  }, [onShowToast]);
 
   /* ── Workspace Synchronization & File Discovery ─────────────────── */
   const refreshWorkspaceFiles = useCallback(async () => {
@@ -706,8 +753,9 @@ export function ViewAsCodeStudio({
           await CodeExecutionService.saveWorkspaceFile(effectiveProjectId, currentFile, displayedCode);
         }
         setSavedCodeByFile((prev) => ({ ...prev, [currentFile]: displayedCode }));
-      } catch (err: any) {
-        if (err?.status === 403) {
+      } catch (err: unknown) {
+        const status = err && typeof err === 'object' && 'status' in err ? (err as { status?: number }).status : undefined;
+        if (status === 403) {
           onShowToast?.('Read-only File', 'This file is read-only and cannot be saved.', 'error');
         }
       } finally {
@@ -798,8 +846,7 @@ export function ViewAsCodeStudio({
       } else if (err instanceof ApiTimeoutError) {
         setGenerationError('Backend unavailable. The code generation service timed out. Please try again.');
       } else {
-        const msg = (err as any)?.detail || (err as any)?.message || 'Code generation failed.';
-        setGenerationError(msg);
+        setGenerationError(extractErrorMessage(err, 'Code generation failed.'));
       }
     } finally {
       setIsGenerating(false);
@@ -884,8 +931,8 @@ export function ViewAsCodeStudio({
         candidateCode: candidate,
         filename: file,
       });
-    } catch (err: any) {
-      onShowToast?.('Generation Error', err?.message || 'Could not generate code', 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Generation Error', extractErrorMessage(err, 'Could not generate code'), 'error');
     } finally {
       setIsGenerating(false);
     }
@@ -917,7 +964,9 @@ export function ViewAsCodeStudio({
       }
       setSavedCodeByFile((prev) => ({ ...prev, [file]: candidateCode }));
       refreshWorkspaceFiles();
-    } catch {}
+    } catch {
+      // keep local buffer if workspace persistence fails
+    }
     setDiffModalState({ isOpen: false, candidateCode: '', filename: '' });
     onShowToast?.('Code Updated', `Accepted regenerated pipeline code for ${file}.`, 'success');
   }, [diffModalState, effectiveProjectId, updateExperimentFileCode, markFileModified, refreshWorkspaceFiles, onShowToast]);
@@ -935,7 +984,9 @@ export function ViewAsCodeStudio({
       }
       setSavedCodeByFile((prev) => ({ ...prev, [currentFile]: codeToApply }));
       refreshWorkspaceFiles();
-    } catch {}
+    } catch {
+      // keep local buffer if workspace persistence fails
+    }
     onShowToast?.('Code Accepted', `Applied AI Copilot code to ${currentFile}`, 'success');
   }, [currentFile, isFileReadOnly, effectiveProjectId, updateExperimentFileCode, markFileModified, refreshWorkspaceFiles, onShowToast]);
 
@@ -973,7 +1024,9 @@ export function ViewAsCodeStudio({
       setExplorerWidth(nextW);
       try {
         localStorage.setItem('ml_studio_explorer_width', String(nextW));
-      } catch { }
+      } catch {
+        /* ignore storage quota errors */
+      }
     };
 
     const onMouseUp = () => {
@@ -999,7 +1052,9 @@ export function ViewAsCodeStudio({
       setBottomPanelHeight(nextH);
       try {
         localStorage.setItem('ml_code_studio_panel_height', String(nextH));
-      } catch { }
+      } catch {
+        /* ignore storage quota errors */
+      }
     };
 
     const onMouseUp = () => {
@@ -1028,8 +1083,9 @@ export function ViewAsCodeStudio({
             setSavedCodeByFile((prev) => ({ ...prev, [name]: res.content }));
           }
         }
-      } catch (err: any) {
-        if (err?.detail?.includes('binary') || err?.message?.includes('binary')) {
+      } catch (err: unknown) {
+        const errMsg = extractErrorMessage(err, '');
+        if (errMsg.includes('binary')) {
           const binaryNotice = `# [Binary Artifact: ${name}]\n# This file contains serialized weights or binary data and cannot be displayed as plain text.`;
           updateExperimentFileCode(name, binaryNotice);
           setSavedCodeByFile((prev) => ({ ...prev, [name]: binaryNotice }));
@@ -1124,8 +1180,9 @@ export function ViewAsCodeStudio({
       }
       setSavedCodeByFile((prev) => ({ ...prev, [currentFile]: displayedCode }));
       refreshWorkspaceFiles();
-    } catch (err: any) {
-      if (err?.status === 403) {
+    } catch (err: unknown) {
+      const status = err && typeof err === 'object' && 'status' in err ? (err as { status?: number }).status : undefined;
+      if (status === 403) {
         onShowToast?.('Read-only File', 'This file is read-only and cannot be saved.', 'error');
         setIsAutosaving(false);
         return;
@@ -1229,7 +1286,9 @@ export function ViewAsCodeStudio({
     if (eventSourceRef.current) {
       try {
         eventSourceRef.current.close();
-      } catch { }
+      } catch {
+        /* ignore close error */
+      }
       eventSourceRef.current = null;
     }
 
@@ -1354,7 +1413,7 @@ export function ViewAsCodeStudio({
                     : exitCode === 130
                       ? 'cancelled'
                       : 'failed');
-            setExecStatus(newStatus as any);
+            setExecStatus(toExecutionStatus(newStatus));
             setQueuePosition(null);
             setLogEntries(prev => [
               ...prev,
@@ -1389,6 +1448,7 @@ export function ViewAsCodeStudio({
                   hyperparameters: parsed.hyperparameters,
                 },
               };
+              lastJobIdRef.current = res.exec_id;
               setFileJob(currentFile, createdJob);
               if (!activeJob) {
                 setActiveJob(createdJob);
@@ -1425,7 +1485,7 @@ export function ViewAsCodeStudio({
         if (rawData.startsWith('[DONE]')) {
           hasExited = true;
           const statusMatch = rawData.match(/status=(\w+)/);
-          const st = (statusMatch?.[1] ?? 'completed') as any;
+          const st = toExecutionStatus(statusMatch?.[1] ?? 'completed');
           setExecStatus(st);
           setExecDuration((Date.now() - startTime) / 1000);
           setLogEntries(prev => [...prev, makeLog(st === 'completed' ? 'info' : 'error', `Execution ${st}`)]);
@@ -1462,7 +1522,7 @@ export function ViewAsCodeStudio({
         else setLogEntries(prev => [...prev, makeLog('debug', rawData.slice(0, 120))]);
       };
 
-      const finalizeExecution = (finalRes: any) => {
+      const finalizeExecution = (finalRes: ExecutionResult) => {
         if (hasExited) return;
         hasExited = true;
         if (pollIntervalRef.current) {
@@ -1470,7 +1530,7 @@ export function ViewAsCodeStudio({
           pollIntervalRef.current = null;
         }
         if (eventSourceRef.current) {
-          try { eventSourceRef.current.close(); } catch { }
+          try { eventSourceRef.current.close(); } catch { /* ignore */ }
           eventSourceRef.current = null;
         }
         if (finalRes.stdout) {
@@ -1486,7 +1546,7 @@ export function ViewAsCodeStudio({
         if (finalRes.is_truncated) {
           setIsOutputTruncated(true);
         }
-        const st = finalRes.status as any;
+        const st = toExecutionStatus(finalRes.status);
         setExecStatus(st);
         setQueuePosition(null);
         setExecExitCode(finalRes.exit_code ?? (finalRes.status === 'completed' ? 0 : null));
@@ -1519,6 +1579,7 @@ export function ViewAsCodeStudio({
               hyperparameters: parsed.hyperparameters,
             },
           };
+          lastJobIdRef.current = res.exec_id;
           setFileJob(currentFile, createdJob);
           if (!activeJob) {
             setActiveJob(createdJob);
@@ -1538,7 +1599,7 @@ export function ViewAsCodeStudio({
       };
 
       es.onerror = () => {
-        try { es.close(); } catch { }
+        try { es.close(); } catch { /* ignore */ }
         if (hasExited) return;
 
         // Poll execution status until terminal — never abort a queued or running job on stream disconnect
@@ -1581,21 +1642,23 @@ export function ViewAsCodeStudio({
             });
         }, 1000);
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       setExecStatus('failed');
       setExecExitCode(null); // CRITICAL: Never fabricate an exit code (e.g. exit 1) for a request that didn't run!
       setExecDuration(null);
       setQueuePosition(null);
-      const isNotFound = err?.status === 404;
-      const isAuth = err?.status === 401 || err?.status === 403;
+      const status = err && typeof err === 'object' && 'status' in err ? (err as { status?: number }).status : undefined;
+      const isNotFound = status === 404;
+      const isAuth = status === 401 || status === 403;
+      const errMsgText = extractErrorMessage(err, 'Could not connect to execution service.');
       const errMsg = isNotFound
         ? '[ML Playground] Execution backend unavailable (404 Not Found). The code execution service is not registered or running.'
         : isAuth
           ? '[ML Playground] Authentication required. Please log in to execute code.'
-          : `[ML Playground] Execution unavailable: ${err?.message || 'Could not connect to execution service.'}`;
+          : `[ML Playground] Execution unavailable: ${errMsgText}`;
       setOutputLines((prev) => [...prev, errMsg]);
       setLogEntries(prev => [...prev, makeLog('error', errMsg.replace('[ML Playground] ', ''))]);
-      onShowToast?.('Execution Unavailable', isNotFound ? 'Backend execution service unavailable (404).' : (err?.message || 'Execution failed.'), 'error');
+      onShowToast?.('Execution Unavailable', isNotFound ? 'Backend execution service unavailable (404).' : extractErrorMessage(err, 'Execution failed.'), 'error');
     }
   };
 
@@ -1605,7 +1668,9 @@ export function ViewAsCodeStudio({
       if (webSocketRef.current && webSocketRef.current.readyState === WebSocket.OPEN) {
         try {
           webSocketRef.current.send(JSON.stringify({ action: 'stop' }));
-        } catch { }
+        } catch {
+          /* ignore ws send error */
+        }
         webSocketRef.current.close();
       }
       if (eventSourceRef.current) {
@@ -1615,10 +1680,17 @@ export function ViewAsCodeStudio({
       setExecStatus('cancelled');
       setQueuePosition(null);
       setOutputLines((p) => [...p, '[ML Playground] Execution cancelled / stopped by user.']);
-    } catch (err: any) {
-      setOutputLines((p) => [...p, `[Error] Failed to stop execution: ${err.message}`]);
+    } catch (err: unknown) {
+      setOutputLines((p) => [...p, `[Error] Failed to stop execution: ${extractErrorMessage(err)}`]);
     }
   };
+
+  const handleRunCodeRef = useRef(handleRunCode);
+  const handleSaveCodeRef = useRef(handleSaveCode);
+  useEffect(() => {
+    handleRunCodeRef.current = handleRunCode;
+    handleSaveCodeRef.current = handleSaveCode;
+  });
 
   /* ── Global IDE Keyboard Shortcuts (Ctrl+Enter: Run, Ctrl+S: Save) ── */
   useEffect(() => {
@@ -1627,17 +1699,17 @@ export function ViewAsCodeStudio({
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         if (execStatus !== 'running' && execStatus !== 'queued' && !isGenerating && displayedCode) {
-          handleRunCode();
+          void handleRunCodeRef.current();
         }
       }
       if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
         e.preventDefault();
-        handleSaveCode();
+        void handleSaveCodeRef.current();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isActive, execStatus, isGenerating, displayedCode, handleRunCode, handleSaveCode]);
+  }, [isActive, execStatus, isGenerating, displayedCode]);
 
   const handleDeployFromCodeStudio = async () => {
     setIsDeployingArtifact(true);
@@ -1654,10 +1726,10 @@ export function ViewAsCodeStudio({
         'success'
       );
       onNavigate?.('deployments', dep.deployment_id);
-    } catch (err: any) {
+    } catch (err: unknown) {
       onShowToast?.(
         'Deployment Failed',
-        err?.detail || err?.message || 'Could not instantiate local serving endpoint.',
+        extractErrorMessage(err, 'Could not instantiate local serving endpoint.'),
         'error'
       );
     } finally {
@@ -1736,9 +1808,9 @@ export function ViewAsCodeStudio({
       text: `Supervised target variable: **${target || 'not set'}** (${inferredTaskType || 'supervised learning'}).`,
     });
 
-    const excludedIds = (dataset?.columns || [])
-      .map((c: any) => (typeof c === 'string' ? c : c?.name))
-      .filter(Boolean)
+    const excludedIds = ((dataset?.columns || []) as ColumnLike[])
+      .map((c) => (typeof c === 'string' ? c : c?.name))
+      .filter((name): name is string => Boolean(name))
       .filter((name: string) => isColumnIdentifier(name));
     if (excludedIds.length > 0) {
       msgs.push({
@@ -1817,13 +1889,13 @@ export function ViewAsCodeStudio({
           });
         }
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       setCopilotChat((prev) => [
         ...prev,
         {
           id: `a-${Date.now()}`,
           role: 'assistant',
-          text: `❌ **[Copilot Request Failed]**\n\n${err?.message || 'Unable to connect to AI Copilot service.'}`,
+          text: `❌ **[Copilot Request Failed]**\n\n${extractErrorMessage(err, 'Unable to connect to AI Copilot service.')}`,
         },
       ]);
     } finally {
@@ -1860,7 +1932,9 @@ export function ViewAsCodeStudio({
       );
       try {
         logSignal('snippet_inserted', snip.id, undefined, 'code_studio');
-      } catch { }
+      } catch {
+        /* ignore telemetry error */
+      }
     } else {
       onShowToast?.('Snippet Inserted', `Added ${snip.title} to ${currentFile}`, 'success');
     }
@@ -2709,7 +2783,7 @@ export function ViewAsCodeStudio({
                   minimapEnabled={true}
                   readOnly={isFileReadOnly}
                   datasetColumns={
-                    dataset?.columns?.map((c: any) => ({
+                    (dataset?.columns as ColumnLike[] | undefined)?.map((c) => ({
                       name: typeof c === 'string' ? c : c.name,
                       type: typeof c === 'object' ? c.type : 'numeric',
                     })) || []

@@ -7,12 +7,10 @@ Ensures:
 4. LocalDeploymentCreate schema supports model-first deployments without requiring job_id
 """
 
-import ast
 import os
 import tempfile
 import numpy as np
 import pandas as pd
-import pytest
 
 from app.ml.code_generator import generate_python_code
 from app.schemas.pipeline import PipelineDAG, PipelineNodeConfig

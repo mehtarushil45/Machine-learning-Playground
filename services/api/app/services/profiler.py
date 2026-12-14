@@ -9,6 +9,7 @@ import math
 import re
 from typing import Any, Sequence
 
+from app.core.column_utils import is_identifier_column_name
 from app.schemas.dataset import ColumnProfile, DatasetProfileResponse
 
 # Datetime pattern matcher (ISO-8601, YYYY-MM-DD, MM/DD/YYYY, etc.)
@@ -101,10 +102,7 @@ def infer_column_type(column_name: str, values: list[Any]) -> str:
     if numeric_count == total_non_missing:
         # Check if it's an Identifier (e.g., id, user_id, row_id with unique integers)
         unique_num_count = len(set(numeric_parsed))
-        is_id_name = any(
-            k in col_name_lower for k in ("id", "_id", "uuid", "key", "pk", "code")
-        )
-        if is_id_name and unique_num_count == total_non_missing and total_non_missing > 1:
+        if is_identifier_column_name(column_name) and unique_num_count == total_non_missing and total_non_missing > 1:
             return "identifier"
 
         # Check if Boolean flags (0 or 1 only)
@@ -135,14 +133,11 @@ def infer_column_type(column_name: str, values: list[Any]) -> str:
     # 4. Check Identifier (UUID or string IDs)
     string_values = [str(v).strip() for v in non_missing]
     unique_str_count = len(set(string_values))
-    is_id_name = any(
-        k in col_name_lower for k in ("id", "_id", "uuid", "key", "pk", "code")
-    )
     uuid_count = sum(1 for s in string_values if UUID_REGEX.match(s))
 
     if (
         uuid_count / total_non_missing >= 0.8
-        or (is_id_name and unique_str_count == total_non_missing)
+        or (is_identifier_column_name(column_name) and unique_str_count == total_non_missing)
         or (unique_str_count == total_non_missing and total_non_missing >= 10)
     ):
         return "identifier"

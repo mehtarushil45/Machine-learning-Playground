@@ -318,9 +318,9 @@ class CopilotService:
             logger.warning("Gemini model '%s' failed (%s). Retrying with next available model...", m, last_err)
 
         if "429" in last_err or "QUOTA" in last_err.upper():
-            raise RuntimeError(f"Gemini Free Tier Rate Limit reached. Please wait a minute before retrying, or configure an alternative key (Groq / OpenAI) in .env.")
+            raise RuntimeError("Gemini Free Tier Rate Limit reached. Please wait a minute before retrying, or configure an alternative key (Groq / OpenAI) in .env.")
         if "503" in last_err or "DEMAND" in last_err.upper():
-            raise RuntimeError(f"Google Gemini is temporarily experiencing high server demand. Please try sending your query again in a few moments.")
+            raise RuntimeError("Google Gemini is temporarily experiencing high server demand. Please try sending your query again in a few moments.")
         raise RuntimeError(f"Gemini API returned {last_err}")
 
     @classmethod

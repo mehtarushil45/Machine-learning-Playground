@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { useProject, type ActiveTrainingConfiguration } from '../../providers/ProjectContext';
+import { extractErrorMessage } from '../../utils/errorUtils';
 import { DataUpload } from './DataUpload';
 import { DataGovernanceCard } from './DataGovernanceCard';
 import { AlgorithmRecommendationPanel } from './AlgorithmRecommendationPanel';
@@ -358,7 +359,7 @@ function TypeCompositionMeter({ columns }: { columns: Array<Partial<ColumnProfil
         {counts.map((g) => (
           <span key={g.type} style={{ fontSize: 9, color: g.color, display: 'flex', alignItems: 'center', gap: 3 }}>
             <span style={{ width: 5, height: 5, borderRadius: '50%', background: g.color, display: 'inline-block', flexShrink: 0 }} />
-            {g.count} {g.type}
+            {g.count} {g.type}
           </span>
         ))}
       </div>
@@ -474,7 +475,6 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
     setInferredTaskType,
     loadDataset,
     resetProject,
-    activeJob: _activeJob,
     setActiveJob,
     setLifecycleStage,
     staleDatasetWarning,
@@ -629,7 +629,6 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
     setIsPreviewLoading(false);
     setPreviewPage(1);
     setPreviewSearch('');
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dataset?.datasetId]);
 
   /* ── Profile & Health Engine Trigger ───────────────────────────── */
@@ -726,13 +725,24 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
   }, [dataset]);
 
   /* ── Dual-Axis Grid Splitter Drag Handlers (C1: No White Lines) ── */
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
   const handleColResizeMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
+    dragCleanupRef.current?.();
     setIsResizingCol(true);
 
     const handleMouseMove = (moveEvent: MouseEvent) => {
       if (!gridContainerRef.current) return;
       const rect = gridContainerRef.current.getBoundingClientRect();
+      if (!rect.width) return;
       const relativeX = moveEvent.clientX - rect.left;
       const pct = (relativeX / rect.width) * 100;
       setSplitCol(Math.max(25, Math.min(75, pct)));
@@ -742,19 +752,23 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
       setIsResizingCol(false);
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', handleMouseUp);
+      dragCleanupRef.current = null;
     };
 
+    dragCleanupRef.current = handleMouseUp;
     document.addEventListener('mousemove', handleMouseMove);
     document.addEventListener('mouseup', handleMouseUp);
   }, []);
 
   const handleRowResizeMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
+    dragCleanupRef.current?.();
     setIsResizingRow(true);
 
     const handleMouseMove = (moveEvent: MouseEvent) => {
       if (!gridContainerRef.current) return;
       const rect = gridContainerRef.current.getBoundingClientRect();
+      if (!rect.height) return;
       const relativeY = moveEvent.clientY - rect.top;
       const pct = (relativeY / rect.height) * 100;
       setSplitRow(Math.max(25, Math.min(75, pct)));
@@ -764,8 +778,10 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
       setIsResizingRow(false);
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', handleMouseUp);
+      dragCleanupRef.current = null;
     };
 
+    dragCleanupRef.current = handleMouseUp;
     document.addEventListener('mousemove', handleMouseMove);
     document.addEventListener('mouseup', handleMouseUp);
   }, []);
@@ -824,8 +840,8 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
     const colIdx = dataset.columns.indexOf(selectedTarget);
     if (colIdx < 0) return false;
     const vals = (dataset.rows || [])
-      .map((r) => r[colIdx])
-      .filter((v) => v !== null && v !== undefined && v !== '');
+      .map((r) => (Array.isArray(r) ? r[colIdx] : r?.[selectedTarget]))
+      .filter((v) => v !== null && v !== undefined && String(v).trim() !== '' && !['na', 'n/a', 'nan', 'null', 'none'].includes(String(v).trim().toLowerCase()));
     return vals.length > 0 && vals.every((v) => !isNaN(Number(v)));
   }, [dataset, selectedTarget]);
 
@@ -842,8 +858,8 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
       const colIdx = dataset.columns.indexOf(selectedTarget);
       if (colIdx >= 0) {
         const vals = (dataset.rows || [])
-          .map((r) => r[colIdx])
-          .filter((v) => v !== null && v !== undefined && v !== '');
+          .map((r) => (Array.isArray(r) ? r[colIdx] : r?.[selectedTarget]))
+          .filter((v) => v !== null && v !== undefined && String(v).trim() !== '' && !['na', 'n/a', 'nan', 'null', 'none'].includes(String(v).trim().toLowerCase()));
         const isNum = vals.length > 0 && vals.every((v) => !isNaN(Number(v)));
         if (!isNum) return 'classification';
         const uniqueCount = new Set(vals).size;
@@ -883,7 +899,7 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
     return profile ? computeDetailedQualityScore(profile) : null;
   }, [profile]);
 
-  const allColumns = dataset?.columns || [];
+  const allColumns = useMemo(() => dataset?.columns || [], [dataset?.columns]);
   const numericSet = useMemo(
     () => (dataset ? new Set(getNumericColumns(dataset.columns, dataset.rows)) : new Set<string>()),
     [dataset],
@@ -931,13 +947,13 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
           ...prev,
           { id: `a-${Date.now()}`, role: 'assistant', text: res.reply },
         ]);
-      } catch (err: any) {
+      } catch (err: unknown) {
         setCopilotChat((prev) => [
           ...prev,
           {
             id: `a-${Date.now()}`,
             role: 'assistant',
-            text: `❌ **[Copilot Request Failed]**\n\n${err?.message || 'Unable to connect to AI Copilot service.'}`,
+            text: `❌ **[Copilot Request Failed]**\n\n${extractErrorMessage(err, 'Unable to connect to AI Copilot service.')}`,
           },
         ]);
       } finally {
@@ -1194,8 +1210,10 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
     effectiveImputer,
     trainTestSplit,
     cvFolds,
+    randomSeed,
     recommendationProvenance,
     setTrainingConfig,
+    flushConfigSync,
     setActiveJob,
     setLifecycleStage,
     onShowToast,
@@ -1221,9 +1239,22 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
     return [];
   }, [previewColumns, allColumns, effectivePreviewRows]);
 
-  // On-demand fetch when user clicks into the Preview tab
+  const previewAttemptedIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (activeView === 'preview' && previewRows.length === 0 && dataset?.datasetId && !isPreviewLoading) {
+    previewAttemptedIdRef.current = null;
+  }, [dataset?.datasetId]);
+
+  // On-demand fetch once per dataset when user clicks into the Preview tab
+  useEffect(() => {
+    if (
+      activeView === 'preview' &&
+      previewRows.length === 0 &&
+      dataset?.datasetId &&
+      !isPreviewLoading &&
+      previewAttemptedIdRef.current !== dataset.datasetId
+    ) {
+      previewAttemptedIdRef.current = dataset.datasetId;
       setIsPreviewLoading(true);
       apiClient
         .get<{ rows: Row[]; columns?: string[] }>(`/datasets/${dataset.datasetId}/preview?limit=100`)
@@ -1246,7 +1277,6 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
     return effectivePreviewRows.filter((row) =>
       Object.values(row).some((val) => String(val ?? '').toLowerCase().includes(q)),
     );
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectivePreviewRows, previewSearch]);
 
   const totalPreviewPages = Math.max(1, Math.ceil(filteredPreviewRows.length / previewPageSize));
@@ -2266,7 +2296,10 @@ export const DatasetProfilerPage = memo(function DatasetProfilerPage({
                           min={2}
                           max={20}
                           value={cvFolds}
-                          onChange={(e) => setCvFolds(parseInt(e.target.value) || 5)}
+                          onChange={(e) => {
+                            const val = parseInt(e.target.value, 10);
+                            setCvFolds(Number.isNaN(val) ? 5 : Math.max(2, Math.min(20, val)));
+                          }}
                           aria-label="Cross-validation folds"
                           style={{
                             width: '100%',

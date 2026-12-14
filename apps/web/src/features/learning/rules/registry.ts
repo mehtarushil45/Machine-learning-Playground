@@ -107,13 +107,13 @@ export const HEADS_UP_RULES: HeadsUpRule[] = [
       }
 
       // 2. Profiler governance leakage findings
-      const leakedFindings: any[] = state.dataset?.profile?.governance?.leaked_features || []
+      const leakedFindings = state.dataset?.profile?.governance?.leaked_features || []
       const selectedLeaked = leakedFindings.filter(
-        (item: any) => state.selectedFeatures.includes(item.feature) && (item.correlation >= 0.90 || item.severity === 'critical'),
+        (item) => state.selectedFeatures.includes(item.feature) && (item.correlation >= 0.90 || item.severity === 'critical'),
       )
 
       if (selectedLeaked.length > 0) {
-        const names = selectedLeaked.map((item: any) => `${item.feature} (score=${item.correlation})`).join(', ')
+        const names = selectedLeaked.map((item) => `${item.feature} (score=${item.correlation})`).join(', ')
         return {
           triggered: true,
           message: `Features with extreme target correlation/association selected: ${names}.`,
@@ -263,15 +263,24 @@ export const HEADS_UP_RULES: HeadsUpRule[] = [
       const code = state.code
       if (!code) return null
 
+      // Strip comments and import lines to prevent false leakage detections
+      const activeCode = code
+        .split('\n')
+        .filter((line) => !/^\s*(?:#|import\s+|from\s+\S+\s+import\s+)/.test(line))
+        .join('\n')
+
       // Check for scaler/imputer fit calls before train_test_split in code
-      const splitIndex = code.indexOf('train_test_split')
+      const splitIndex = activeCode.search(/\btrain_test_split\b/)
+      if (splitIndex === -1) return null
+
       const transformers = ['StandardScaler', 'MinMaxScaler', 'SimpleImputer', 'OneHotEncoder', 'RobustScaler']
 
       for (const t of transformers) {
-        const transIndex = code.indexOf(t)
-        const fitIndex = code.indexOf('.fit', transIndex)
+        const transIndex = activeCode.indexOf(t)
+        if (transIndex === -1) continue
+        const fitIndex = activeCode.indexOf('.fit', transIndex)
 
-        if (splitIndex !== -1 && fitIndex !== -1 && fitIndex < splitIndex) {
+        if (fitIndex !== -1 && fitIndex < splitIndex) {
           return {
             triggered: true,
             message: `Transformer '${t}' is fitted before 'train_test_split' in code.`,
@@ -281,7 +290,7 @@ export const HEADS_UP_RULES: HeadsUpRule[] = [
 
         // Also check if fit_transform is called directly on df / X before split
         const dfFitPattern = new RegExp(`${t}[^;]*?\\.fit_transform\\s*\\(\\s*(?:df|data|X)\\s*\\)`)
-        if (splitIndex !== -1 && dfFitPattern.test(code)) {
+        if (dfFitPattern.test(activeCode)) {
           return {
             triggered: true,
             message: `Transformer '${t}' is applied to unpartitioned dataset variable rather than X_train.`,

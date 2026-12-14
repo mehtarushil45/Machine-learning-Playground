@@ -162,7 +162,7 @@ export function UserGuidePage({ onNavigate }: UserGuidePageProps) {
         term: 'Regression',
         category: 'Foundations',
         definition:
-          'Predicting a continuous number. Examples: What will the house sell for? (\$420,000), What score will a student get? (86), What will tomorrow’s temperature be? (74.5°).',
+          'Predicting a continuous number. Examples: What will the house sell for? ($420,000), What score will a student get? (86), What will tomorrow’s temperature be? (74.5°).',
       },
       {
         term: 'Train / Test Split',
@@ -266,7 +266,7 @@ export function UserGuidePage({ onNavigate }: UserGuidePageProps) {
         term: 'Feature Scaling',
         category: 'Data & Preprocessing',
         definition:
-          'Adjusting numeric columns to a consistent scale so that columns with huge numbers (e.g. Salary \$120,000) don’t drown out columns with small numbers (e.g. Age 28).',
+          'Adjusting numeric columns to a consistent scale so that columns with huge numbers (e.g. Salary $120,000) don’t drown out columns with small numbers (e.g. Age 28).',
       },
       {
         term: 'StandardScaler (Z-Score)',
@@ -512,7 +512,7 @@ export function UserGuidePage({ onNavigate }: UserGuidePageProps) {
         term: 'Mean Absolute Error (MAE)',
         category: 'Evaluation Metrics',
         definition:
-          'The average error distance in regression, expressed in original units (e.g. predictions are off by \$15 on average). Simple and intuitive.',
+          'The average error distance in regression, expressed in original units (e.g. predictions are off by $15 on average). Simple and intuitive.',
       },
       {
         term: 'Root Mean Squared Error (RMSE)',

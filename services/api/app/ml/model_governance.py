@@ -102,13 +102,16 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import uuid
 
+from app.core.atomic_io import atomic_write_json
 from app.core.security import resolve_safe_path, validate_safe_id
 
 logger = logging.getLogger("apex_ml.governance")
+_GOV_LOCK = threading.RLock()
 
 # ---------------------------------------------------------------------------
 # Storage layout (mirrors model_registry._model_dir)
@@ -169,24 +172,22 @@ _STATE_TO_EVENT: Dict[str, str] = {
 
 def _load_governance(model_id: str) -> Optional[Dict[str, Any]]:
     path = _governance_path(model_id)
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception as exc:
-        logger.error("Failed to read governance for %s: %s", model_id, exc)
-        return None
+    with _GOV_LOCK:
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception as exc:
+            logger.error("Failed to read governance for %s: %s", model_id, exc)
+            return None
 
 
 def _save_governance(model_id: str, data: Dict[str, Any]) -> None:
-    _ensure_model_dir(model_id)
-    data["updated_at"] = datetime.now(timezone.utc).isoformat()
-    path = _governance_path(model_id)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, default=str)
-    os.replace(tmp, path)
+    with _GOV_LOCK:
+        _ensure_model_dir(model_id)
+        data["updated_at"] = datetime.now(timezone.utc).isoformat()
+        atomic_write_json(_governance_path(model_id), data)
 
 
 def _load_governance_or_raise(model_id: str) -> Dict[str, Any]:
@@ -262,8 +263,8 @@ def initialise_governance(
     # ── Deployment Readiness Report ───────────────────────────────────────
     readiness_report: Dict[str, Any] = {}
     try:
-        from app.ml.deployment_readiness import generate_readiness_report  # noqa: PLC0415
-        from app.ml.model_registry import get_model_by_id                   # noqa: PLC0415
+        from app.ml.deployment_readiness import generate_readiness_report
+        from app.ml.model_registry import get_model_by_id
         meta = get_model_by_id(model_id) or {}
         readiness_report = generate_readiness_report(meta, lineage)
     except Exception as exc:
@@ -274,11 +275,12 @@ def initialise_governance(
 
     # ── Champion status (required for model card) ─────────────────────────
     champion_status = "CHALLENGER"
-    algorithm: str = lineage.get("algorithm", "")
-    dataset_id: str = lineage.get("dataset", {}).get("dataset_id", "")
+    algorithm: str = str(lineage.get("algorithm") or "")
+    dataset_meta = lineage.get("dataset")
+    dataset_id: str = str(dataset_meta.get("dataset_id") or "") if isinstance(dataset_meta, dict) else ""
 
     try:
-        from app.ml.model_version_manager import get_champion, set_champion  # noqa: PLC0415
+        from app.ml.model_version_manager import get_champion, set_champion
         if algorithm and dataset_id:
             existing_champion = get_champion(algorithm, dataset_id)
             if existing_champion is None:
@@ -301,8 +303,8 @@ def initialise_governance(
     # ── Model Card ────────────────────────────────────────────────────────
     model_card: Dict[str, Any] = {}
     try:
-        from app.ml.model_card import generate_model_card           # noqa: PLC0415
-        from app.ml.model_registry import get_model_by_id           # noqa: PLC0415
+        from app.ml.model_card import generate_model_card
+        from app.ml.model_registry import get_model_by_id
         meta = get_model_by_id(model_id) or {}
         model_card = generate_model_card(
             model_metadata=meta,
@@ -326,17 +328,18 @@ def initialise_governance(
         reason="Automatic registration on training completion.",
     )
 
-    gov: Dict[str, Any] = {
-        "model_id":         model_id,
-        "current_state":    "REGISTERED",
-        "event_log":        [initial_event],
-        "readiness_report": readiness_report,
-        "model_card":       model_card,
-        "created_at":       now,
-        "updated_at":       now,
-    }
+    with _GOV_LOCK:
+        gov: Dict[str, Any] = {
+            "model_id":         model_id,
+            "current_state":    "REGISTERED",
+            "event_log":        [initial_event],
+            "readiness_report": readiness_report,
+            "model_card":       model_card,
+            "created_at":       now,
+            "updated_at":       now,
+        }
 
-    _save_governance(model_id, gov)
+        _save_governance(model_id, gov)
 
     logger.info(
         "Governance initialised — model_id=%s state=REGISTERED "
@@ -380,36 +383,37 @@ def transition_state(
             f"Valid states: {sorted(_ALL_STATES)}"
         )
 
-    gov = _load_governance_or_raise(model_id)
-    current = gov["current_state"]
-    allowed = _VALID_TRANSITIONS.get(current, frozenset())
+    with _GOV_LOCK:
+        gov = _load_governance_or_raise(model_id)
+        current = gov["current_state"]
+        allowed = _VALID_TRANSITIONS.get(current, frozenset())
 
-    if target_state not in allowed:
-        raise ValueError(
-            f"Invalid transition '{current}' → '{target_state}'. "
-            f"Allowed from '{current}': "
-            f"{sorted(allowed) or '(none — terminal state)'}"
+        if target_state not in allowed:
+            raise ValueError(
+                f"Invalid transition '{current}' → '{target_state}'. "
+                f"Allowed from '{current}': "
+                f"{sorted(allowed) or '(none — terminal state)'}"
+            )
+
+        event_type = _STATE_TO_EVENT.get(target_state, "TRANSITIONED")
+        event = _make_event(
+            event_type=event_type,
+            previous_state=current,
+            new_state=target_state,
+            performed_by=performed_by,
+            reason=reason,
         )
 
-    event_type = _STATE_TO_EVENT.get(target_state, "TRANSITIONED")
-    event = _make_event(
-        event_type=event_type,
-        previous_state=current,
-        new_state=target_state,
-        performed_by=performed_by,
-        reason=reason,
-    )
+        gov["current_state"] = target_state
+        gov["event_log"].append(event)
 
-    gov["current_state"] = target_state
-    gov["event_log"].append(event)
+        # Refresh Model Card to reflect new state (non-blocking)
+        try:
+            _refresh_model_card(model_id, gov)
+        except Exception as exc:
+            logger.warning("Model card refresh failed after transition: %s", exc)
 
-    # Refresh Model Card to reflect new state (non-blocking)
-    try:
-        _refresh_model_card(model_id, gov)
-    except Exception as exc:
-        logger.warning("Model card refresh failed after transition: %s", exc)
-
-    _save_governance(model_id, gov)
+        _save_governance(model_id, gov)
 
     logger.info(
         "State transition — model_id=%s %s → %s (by=%s)",
@@ -437,42 +441,43 @@ def rollback_governance(
     Returns:
         Updated governance record dict.
     """
-    gov = _load_governance(model_id)
-    if gov is None:
-        # Create a minimal record if governance.json is missing (resilience)
-        now = datetime.now(timezone.utc).isoformat()
-        gov = {
-            "model_id":         model_id,
-            "current_state":    "DEPRECATED",
-            "event_log":        [],
-            "readiness_report": {},
-            "model_card":       {},
-            "created_at":       now,
-            "updated_at":       now,
-        }
-        logger.warning(
-            "No governance record found for %s; creating minimal record for rollback.",
-            model_id,
+    with _GOV_LOCK:
+        gov = _load_governance(model_id)
+        if gov is None:
+            # Create a minimal record if governance.json is missing (resilience)
+            now = datetime.now(timezone.utc).isoformat()
+            gov = {
+                "model_id":         model_id,
+                "current_state":    "DEPRECATED",
+                "event_log":        [],
+                "readiness_report": {},
+                "model_card":       {},
+                "created_at":       now,
+                "updated_at":       now,
+            }
+            logger.warning(
+                "No governance record found for %s; creating minimal record for rollback.",
+                model_id,
+            )
+
+        previous = gov["current_state"]
+        event = _make_event(
+            event_type="ROLLED_BACK",
+            previous_state=previous,
+            new_state="PRODUCTION",
+            performed_by=performed_by,
+            reason=reason or f"Rolled back to version {model_id}.",
         )
 
-    previous = gov["current_state"]
-    event = _make_event(
-        event_type="ROLLED_BACK",
-        previous_state=previous,
-        new_state="PRODUCTION",
-        performed_by=performed_by,
-        reason=reason or f"Rolled back to version {model_id}.",
-    )
+        gov["current_state"] = "PRODUCTION"
+        gov["event_log"].append(event)
 
-    gov["current_state"] = "PRODUCTION"
-    gov["event_log"].append(event)
+        try:
+            _refresh_model_card(model_id, gov)
+        except Exception:
+            pass
 
-    try:
-        _refresh_model_card(model_id, gov)
-    except Exception:
-        pass
-
-    _save_governance(model_id, gov)
+        _save_governance(model_id, gov)
     logger.info("Rollback governance applied — model_id=%s", model_id)
     return gov
 
@@ -494,31 +499,32 @@ def deprecate_governance(
     Returns:
         Updated governance record or empty dict if record not found.
     """
-    gov = _load_governance(model_id)
-    if gov is None:
-        logger.warning(
-            "deprecate_governance: no record for %s — skipping.", model_id
-        )
-        return {}
+    with _GOV_LOCK:
+        gov = _load_governance(model_id)
+        if gov is None:
+            logger.warning(
+                "deprecate_governance: no record for %s — skipping.", model_id
+            )
+            return {}
 
-    previous = gov["current_state"]
-    # Allow deprecation from any non-terminal state
-    if previous == "ARCHIVED":
-        logger.warning(
-            "deprecate_governance: model %s is ARCHIVED — skipping.", model_id
-        )
-        return gov
+        previous = gov["current_state"]
+        # Skip already-terminal or already-deprecated states cleanly
+        if previous in ("ARCHIVED", "DEPRECATED"):
+            logger.warning(
+                "deprecate_governance: model %s is %s — skipping.", model_id, previous
+            )
+            return gov
 
-    event = _make_event(
-        event_type="DEPRECATED",
-        previous_state=previous,
-        new_state="DEPRECATED",
-        performed_by=performed_by,
-        reason=reason or "Auto-deprecated: superseded by rollback.",
-    )
-    gov["current_state"] = "DEPRECATED"
-    gov["event_log"].append(event)
-    _save_governance(model_id, gov)
+        event = _make_event(
+            event_type="DEPRECATED",
+            previous_state=previous,
+            new_state="DEPRECATED",
+            performed_by=performed_by,
+            reason=reason or "Auto-deprecated: superseded by rollback.",
+        )
+        gov["current_state"] = "DEPRECATED"
+        gov["event_log"].append(event)
+        _save_governance(model_id, gov)
     logger.info("Deprecated governance — model_id=%s (was %s)", model_id, previous)
     return gov
 
@@ -577,9 +583,9 @@ def _refresh_model_card(model_id: str, gov: Dict[str, Any]) -> None:
     Uses lazy imports to avoid circular imports at module load time.
     All failures are silently swallowed — callers should guard with try/except.
     """
-    from app.ml.model_card import generate_model_card      # noqa: PLC0415
-    from app.ml.model_registry import get_model_by_id      # noqa: PLC0415
-    from app.ml.model_lineage import get_lineage            # noqa: PLC0415
+    from app.ml.model_card import generate_model_card
+    from app.ml.model_registry import get_model_by_id
+    from app.ml.model_lineage import get_lineage
 
     meta = get_model_by_id(model_id) or {}
     lineage = get_lineage(model_id) or {}
@@ -587,7 +593,7 @@ def _refresh_model_card(model_id: str, gov: Dict[str, Any]) -> None:
     # Resolve champion status
     champion_status = "CHALLENGER"
     try:
-        from app.ml.model_version_manager import get_champion  # noqa: PLC0415
+        from app.ml.model_version_manager import get_champion
         algorithm = meta.get("algorithm", "")
         dataset_id = meta.get("dataset_id", "")
         if algorithm and dataset_id:

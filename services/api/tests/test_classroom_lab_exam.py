@@ -12,8 +12,8 @@ Verifies:
 
 import asyncio
 import os
-import tempfile
 from types import SimpleNamespace
+from typing import Any
 import uuid
 import pytest
 import pandas as pd
@@ -23,7 +23,6 @@ from app.database import AsyncSessionLocal, engine
 from app.models.user import UserRole
 from app.services.code_execution_service import start_execution, get_execution
 from app.routers.classrooms import (
-    CURATED_LAB_EXAMS,
     list_lab_exams,
     get_lab_exam,
     deploy_lab_model,
@@ -51,7 +50,7 @@ def dispose_db():
 @pytest.mark.asyncio
 async def test_university_lab_exam_singleton_lifecycle():
     """Verify entire university lab exam workflow with in-place deployment guarantee."""
-    fake_student = SimpleNamespace(
+    fake_student: Any = SimpleNamespace(
         id=uuid.uuid4(),
         organisation_id=uuid.uuid4(),
         role=UserRole.learner,

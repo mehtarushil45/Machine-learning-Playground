@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 logger = logging.getLogger("apex_ml.monitoring.manager")
 
@@ -380,7 +380,7 @@ def run_performance_check(monitoring_id: str, performed_by: str = "system") -> d
     )
 
     # Process alerts
-    baseline_metrics = perf_baseline.get("training_metrics", {})
+    baseline_metrics = perf_baseline.get("training_metrics") or perf_baseline.get("metrics") or {}
     alerts = _ae().process_report_alerts(
         monitoring_id=monitoring_id,
         deployment_id=deployment_id,
@@ -416,7 +416,10 @@ def run_performance_check(monitoring_id: str, performed_by: str = "system") -> d
             logger.warning("Performance retraining suggestion failed (non-blocking): %s", e)
 
     reg.save_report(monitoring_id, "performance", perf_report)
-    reg.update_monitor_status(monitoring_id, {"last_performance_check": _utc_now()})
+    reg.update_monitor_status(monitoring_id, {
+        "last_performance_check": _utc_now(),
+        "active_alerts_count": len(reg.list_alerts(monitoring_id, resolved=False)),
+    })
     return perf_report
 
 
@@ -462,7 +465,10 @@ def run_system_check(monitoring_id: str, performed_by: str = "system") -> dict:
 
         reg.save_report(monitoring_id, "system", sys_report)
 
-    reg.update_monitor_status(monitoring_id, {"last_system_check": _utc_now()})
+    reg.update_monitor_status(monitoring_id, {
+        "last_system_check": _utc_now(),
+        "active_alerts_count": len(reg.list_alerts(monitoring_id, resolved=False)),
+    })
     return sys_report
 
 
@@ -515,16 +521,18 @@ def run_full_check(monitoring_id: str, performed_by: str = "system") -> dict:
 
 def submit_actuals(monitoring_id: str, actuals_list: List[dict]) -> dict:
     """Submit ground truth labels. Delegates to performance_monitor."""
-    config = _registry().get_monitor(monitoring_id)
+    reg = _registry()
+    config = reg.get_monitor(monitoring_id)
     if not config:
         raise ValueError(f"Monitor '{monitoring_id}' not found.")
     result = _pm().submit_actuals(monitoring_id=monitoring_id, actuals_list=actuals_list)
-    current_status = _registry().get_monitor_status(monitoring_id) or {}
-    _registry().update_monitor_status(monitoring_id, {
-        "predictions_since_last_check": current_status.get(
-            "predictions_since_last_check", 0
-        ) + result.get("submitted_count", 0),
-    })
+    with reg._REGISTRY_LOCK:
+        current_status = reg.get_monitor_status(monitoring_id) or {}
+        reg.update_monitor_status(monitoring_id, {
+            "predictions_since_last_check": current_status.get(
+                "predictions_since_last_check", 0
+            ) + result.get("submitted_count", 0),
+        })
     return result
 
 

@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import io
 import json
 import logging
 import os
@@ -183,14 +182,15 @@ def validate_csv_file(file_path: str, max_size_bytes: int) -> CSVValidationResul
                     errors=["CSV is missing a valid header row."],
                 )
 
-            columns = [col.strip() for col in header if col.strip()]
-            if not columns:
+            if any(not col.strip() for col in header):
                 return CSVValidationResult(
                     is_valid=False,
                     encoding=_normalise_encoding(detected_encoding),
                     delimiter=detected_delimiter,
-                    errors=["Header row contains only blank column names."],
+                    errors=["Header row contains blank or unnamed column(s)."],
                 )
+
+            columns = [col.strip() for col in header]
 
             # Data rows — streaming count + limited sample collection
             for row in reader:

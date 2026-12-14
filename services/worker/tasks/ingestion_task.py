@@ -36,7 +36,6 @@ from __future__ import annotations
 import csv as _csv_module
 import logging
 import os
-import sys
 from datetime import datetime, timezone
 from typing import Any
 

@@ -19,6 +19,7 @@ try:
 except ImportError:
     duckdb = None  # type: ignore
 
+from app.core.column_utils import is_identifier_column_name
 from app.schemas.dataset import (
     ColumnProfile,
     DataGovernanceReport,
@@ -217,8 +218,7 @@ class DuckDBProfilerEngine:
                 detailed_type = "free_text"
 
                 if is_numeric_type:
-                    is_id_name = any(k in col_name_lower for k in ("id", "_id", "uuid", "pk", "key", "code"))
-                    if is_id_name and unique_cnt == row_count and row_count > 1:
+                    if is_identifier_column_name(col_name) and unique_cnt == row_count and row_count > 1:
                         detected_type = "identifier"
                         detailed_type = "identifier"
                         identifier_columns.append(col_name)
@@ -242,8 +242,7 @@ class DuckDBProfilerEngine:
                     detected_type = "datetime"
                     detailed_type = "datetime"
                 else:
-                    is_id_name = any(k in col_name_lower for k in ("id", "_id", "uuid", "pk", "key", "code"))
-                    if unique_cnt == row_count and (is_id_name or row_count >= 10):
+                    if unique_cnt == row_count and (is_identifier_column_name(col_name) or row_count >= 10):
                         detected_type = "identifier"
                         detailed_type = "identifier"
                         identifier_columns.append(col_name)

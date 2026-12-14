@@ -68,7 +68,7 @@ const blueBadgeStyle: React.CSSProperties = {
 };
 
 function getScore(job: JobEntity): { key: string; val: number | string } {
-  const m = (job.metadata?.metrics || (job as any).metrics || {}) as Record<string, any>;
+  const m = (job.metadata?.metrics || job.metrics || {}) as Record<string, unknown>;
   for (const k of ['accuracy', 'f1_score', 'f1', 'r2_score', 'r2', 'precision', 'recall', 'rmse', 'mae']) {
     if (k in m && typeof m[k] === 'number') {
       return { key: k, val: m[k] };
@@ -108,11 +108,21 @@ export const ExperimentLeaderboard: React.FC<ExperimentLeaderboardProps> = ({
   const [selectedRunIds, setSelectedRunIds] = useState<string[]>([currentJob.job_id]);
   const [promotedJobId, setPromotedJobId] = useState<string | null>(null);
 
-  const handlePromoteChampion = (job: JobEntity) => {
+  const handlePromoteChampion = async (job: JobEntity) => {
+    const prevPromoted = promotedJobId;
     setPromotedJobId(job.job_id);
     onPromoteChampion?.(job);
     if (job.job_id) {
-      ModelRegistryService.promoteModel(job.job_id).catch(() => {});
+      try {
+        await ModelRegistryService.promoteModel(job.job_id);
+      } catch (err: unknown) {
+        // Only roll back if the backend rejected promotion for an existing registered model
+        const status = err && typeof err === 'object' && 'status' in err ? (err as { status?: number }).status : undefined;
+        if (status && status !== 404) {
+          setPromotedJobId(prevPromoted);
+          console.warn('Champion promotion failed:', err);
+        }
+      }
     }
   };
 
@@ -155,15 +165,23 @@ export const ExperimentLeaderboard: React.FC<ExperimentLeaderboardProps> = ({
 
     const list = Array.from(map.values());
 
-    // Sort by primary score descending
+    // Sort transitively using canonical score comparability
+    const isErrorMetric = (k: string) => ['mae', 'mse', 'rmse'].includes(k.toLowerCase());
+    const metricGroup = (k: string) => (isErrorMetric(k) ? 1 : 0);
     list.sort((a, b) => {
       const sa = getScore(a.job);
       const sb = getScore(b.job);
-      if (typeof sa.val === 'number' && typeof sb.val === 'number') {
-        const isError = ['mae', 'mse', 'rmse'].includes(sa.key.toLowerCase());
-        return isError ? sa.val - sb.val : sb.val - sa.val;
-      }
-      return 0;
+      const aNum = typeof sa.val === 'number';
+      const bNum = typeof sb.val === 'number';
+      if (!aNum && !bNum) return 0;
+      if (!aNum) return 1;
+      if (!bNum) return -1;
+      const gA = metricGroup(sa.key);
+      const gB = metricGroup(sb.key);
+      if (gA !== gB) return gA - gB;
+      const valA = sa.val as number;
+      const valB = sb.val as number;
+      return isErrorMetric(sa.key) ? valA - valB : valB - valA;
     });
 
     if (promotedJobId) {
@@ -208,7 +226,11 @@ export const ExperimentLeaderboard: React.FC<ExperimentLeaderboardProps> = ({
       .filter(Boolean) as Array<{ job: JobEntity; fileName?: string }>;
   }, [selectedRunIds, allRuns]);
 
-  const championRun = allRuns[0];
+  const championRun = useMemo(
+    () => allRuns.find((r) => r.job.status === 'COMPLETED') || allRuns[0],
+    [allRuns]
+  );
+  const championJobId = championRun?.job.job_id;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', background: T.bg }}>
@@ -473,7 +495,7 @@ export const ExperimentLeaderboard: React.FC<ExperimentLeaderboardProps> = ({
           </thead>
           <tbody>
             {filteredRuns.map(({ job, fileName }, idx) => {
-              const isChampion = idx === 0;
+              const isChampion = job.job_id === championJobId;
               const isSelectedForDiff = selectedRunIds.includes(job.job_id);
               const isCurrent = job.job_id === currentJob.job_id;
               const score = getScore(job);

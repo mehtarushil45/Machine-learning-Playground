@@ -349,7 +349,7 @@ def _read_sample(
 
 
 def _check_duplicates(
-    sample_rows: list[dict[str, str]],
+    sample_rows: list[dict[Any, Any]],
     row_count: int,
     issues: list[ValidationIssue],
 ) -> int:
@@ -357,7 +357,15 @@ def _check_duplicates(
     if not sample_rows:
         return 0
 
-    row_hashes = [hash(tuple(sorted(r.items()))) for r in sample_rows]
+    def _canonical_row_key(row: dict[Any, Any]) -> tuple[tuple[str, str], ...]:
+        items: list[tuple[str, str]] = []
+        for k, v in row.items():
+            key_str = "__extra__" if k is None else str(k)
+            val_str = "" if v is None else str(v)
+            items.append((key_str, val_str))
+        return tuple(sorted(items))
+
+    row_hashes = [hash(_canonical_row_key(r)) for r in sample_rows]
     unique_count = len(set(row_hashes))
     sample_dup_count = len(sample_rows) - unique_count
 

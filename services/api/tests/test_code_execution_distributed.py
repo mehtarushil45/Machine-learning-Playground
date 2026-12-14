@@ -6,12 +6,11 @@ Milestone 5 (Pillar 2: Enterprise Code Studio) verification.
 from __future__ import annotations
 
 import asyncio
-import os
 import types
+from typing import Any, cast
 import uuid
 import pytest
 from httpx import AsyncClient, ASGITransport
-from unittest.mock import patch, MagicMock
 
 from app.dependencies import get_current_active_user
 from app.main import app
@@ -19,7 +18,6 @@ from app.services.code_execution_service import (
     start_execution,
     get_execution,
     stop_execution,
-    stream_execution_events,
 )
 from services.worker.tasks.code_execution_task import execute_code_sandbox
 
@@ -86,7 +84,7 @@ print("Celery Worker Sandbox running...")
 sys.stderr.write("Sample warning message\\n")
 """
     exec_id = "test-celery-worker-exec-001"
-    res = execute_code_sandbox(
+    res = cast(Any, execute_code_sandbox)(
         exec_id,
         code,
         filename="train_worker.py",

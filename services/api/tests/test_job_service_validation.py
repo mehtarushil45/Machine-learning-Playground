@@ -1,6 +1,5 @@
 """Focused unit and regression tests for job_service validation and algorithm compatibility."""
 
-import os
 from fastapi import HTTPException
 import pandas as pd
 import pytest

@@ -30,7 +30,7 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
-from app.ml.model_registry import list_models, _REGISTRY_ROOT
+from app.ml.model_registry import list_models
 
 logger = logging.getLogger("apex_ml.leaderboard")
 

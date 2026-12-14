@@ -1,10 +1,39 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { User, Lock, Eye, EyeOff, Loader2, AlertCircle, CheckCircle2, Shield, FileText, X } from 'lucide-react';
-import { useAuthContext, resolveApiBase } from '../../providers/AuthContext';
+import { useAuthContext } from '../../providers/authContextStore';
+import { resolveApiBase } from '../../services/apiClient';
+import { extractErrorMessage } from '../../utils/errorUtils';
+
+interface GoogleOAuthTokenResponse {
+  access_token?: string;
+  error?: string;
+  error_description?: string;
+}
+
+interface GoogleOAuth2Namespace {
+  initTokenClient: (config: {
+    client_id: string;
+    scope: string;
+    callback: (response: GoogleOAuthTokenResponse) => void | Promise<void>;
+  }) => { requestAccessToken: (options?: { prompt?: string }) => void };
+}
+
+interface GoogleWindow extends Window {
+  google?: {
+    accounts?: {
+      oauth2?: GoogleOAuth2Namespace;
+    };
+  };
+}
+
+function getGoogleOAuth2(): GoogleOAuth2Namespace | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (window as GoogleWindow).google?.accounts?.oauth2;
+}
 
 function loadGoogleIdentitySdk(timeoutMs = 5000): Promise<boolean> {
   if (typeof window === 'undefined') return Promise.resolve(false);
-  if ((window as any).google?.accounts?.oauth2) return Promise.resolve(true);
+  if (getGoogleOAuth2()) return Promise.resolve(true);
   if (typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent || '')) {
     return Promise.resolve(false);
   }
@@ -15,17 +44,8 @@ function loadGoogleIdentitySdk(timeoutMs = 5000): Promise<boolean> {
       'script[src*="accounts.google.com/gsi/client"]'
     );
 
-    if (!existing) {
-      const script = document.createElement('script');
-      script.src = 'https://accounts.google.com/gsi/client';
-      script.async = true;
-      script.defer = true;
-      script.onerror = () => resolve(false);
-      document.head.appendChild(script);
-    }
-
     const timer = window.setInterval(() => {
-      if ((window as any).google?.accounts?.oauth2) {
+      if (getGoogleOAuth2()) {
         window.clearInterval(timer);
         resolve(true);
       } else if (Date.now() - start >= timeoutMs) {
@@ -33,6 +53,18 @@ function loadGoogleIdentitySdk(timeoutMs = 5000): Promise<boolean> {
         resolve(false);
       }
     }, 100);
+
+    if (!existing) {
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onerror = () => {
+        window.clearInterval(timer);
+        resolve(false);
+      };
+      document.head.appendChild(script);
+    }
   });
 }
 
@@ -43,11 +75,17 @@ export interface LoginPageProps {
 }
 
 export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: LoginPageProps) {
-  const { login, loginWithOAuth, isAuthenticated } = useAuthContext();
-  const hasJustAuthenticated = useRef(false);
+  const { login, loginWithOAuth } = useAuthContext();
+  const hasNavigatedRef = useRef(false);
 
   const [mode, setMode] = useState<'login' | 'register'>(defaultMode);
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(() => {
+    try {
+      return localStorage.getItem('ml_last_login_email') || '';
+    } catch {
+      return '';
+    }
+  });
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -61,13 +99,12 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Redirect to workspace only when an authentication action was completed
-  useEffect(() => {
-    if (isAuthenticated && hasJustAuthenticated.current) {
-      if (onSuccess) onSuccess();
-      else if (onNavigate) onNavigate('workspace');
-    }
-  }, [isAuthenticated, onSuccess, onNavigate]);
+  const completeAuthNavigation = useCallback(() => {
+    if (hasNavigatedRef.current) return;
+    hasNavigatedRef.current = true;
+    if (onSuccess) onSuccess();
+    else if (onNavigate) onNavigate('workspace');
+  }, [onSuccess, onNavigate]);
 
   /* ── Interactive Plexus + Low-Poly + Energy Ring Background Canvas ──── */
   useEffect(() => {
@@ -328,9 +365,7 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
             localStorage.removeItem('ml_last_login_email');
           }
 
-          hasJustAuthenticated.current = true;
-          if (onSuccess) onSuccess();
-          else if (onNavigate) onNavigate('workspace');
+          completeAuthNavigation();
         } else {
           // Register Flow
           const regRes = await fetch(`${resolveApiBase()}/auth/register`, {
@@ -354,21 +389,19 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
               username: trimmedEmail,
               password: password,
             });
-            hasJustAuthenticated.current = true;
-            if (onSuccess) onSuccess();
-            else if (onNavigate) onNavigate('workspace');
+            completeAuthNavigation();
           } catch {
             setMode('login');
             setInfoMessage('Account created! Please sign in with your password.');
           }
         }
-      } catch (err: any) {
-        setErrorMessage(err.message || 'Authentication failed. Please check your credentials.');
+      } catch (err: unknown) {
+        setErrorMessage(extractErrorMessage(err, 'Authentication failed. Please check your credentials.'));
       } finally {
         setIsSubmitting(false);
       }
     },
-    [email, password, fullName, mode, rememberMe, login, onSuccess, onNavigate]
+    [email, password, fullName, mode, rememberMe, login, completeAuthNavigation]
   );
 
 
@@ -423,17 +456,18 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
       }
 
       const sdkReady = await loadGoogleIdentitySdk();
-      if (!sdkReady || !(window as any).google?.accounts?.oauth2) {
+      const oauth2 = getGoogleOAuth2();
+      if (!sdkReady || !oauth2) {
         setErrorMessage(
           'Google Identity SDK failed to load in your browser (blocked by network or content blocker). Please sign in with your email and password.'
         );
         return;
       }
 
-      const client = (window as any).google.accounts.oauth2.initTokenClient({
+      const client = oauth2.initTokenClient({
         client_id: activeClientId,
         scope: 'openid email profile',
-        callback: async (tokenResponse: any) => {
+        callback: async (tokenResponse: GoogleOAuthTokenResponse) => {
           if (tokenResponse?.error) {
             setErrorMessage(tokenResponse.error_description || tokenResponse.error || 'Google sign-in was cancelled.');
             return;
@@ -455,11 +489,9 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
                 full_name: userInfo.name,
                 id_token: tokenResponse.access_token,
               });
-              hasJustAuthenticated.current = true;
-              if (onSuccess) onSuccess();
-              else if (onNavigate) onNavigate('workspace');
-            } catch (err: any) {
-              setErrorMessage(err.message || 'Google authentication failed.');
+              completeAuthNavigation();
+            } catch (err: unknown) {
+              setErrorMessage(extractErrorMessage(err, 'Google authentication failed.'));
             } finally {
               setIsSubmitting(false);
             }

@@ -1,7 +1,9 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { LoginPage } from '../features/auth/LoginPage';
-import { AuthContext, type AuthContextValue } from '../providers/AuthContext';
+import { AuthContext, type AuthContextValue } from '../providers/authContextStore';
+
+type GoogleWindow = Window & { google?: unknown };
 
 describe('LoginPage Component', () => {
   const mockLogin = vi.fn();
@@ -207,8 +209,9 @@ describe('LoginPage Component', () => {
 
   it('shows specific SDK error when Client ID exists but Google Identity SDK fails to load', async () => {
     vi.stubEnv('VITE_GOOGLE_CLIENT_ID', 'configured-client-123.apps.googleusercontent.com');
-    const originalGoogle = (window as any).google;
-    delete (window as any).google;
+    const googleWin = window as GoogleWindow;
+    const originalGoogle = googleWin.google;
+    delete googleWin.google;
     try {
       renderWithAuth(<LoginPage />);
       fireEvent.click(screen.getByRole('button', { name: /google/i }));
@@ -218,7 +221,7 @@ describe('LoginPage Component', () => {
       expect(mockLoginWithOAuth).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllEnvs();
-      (window as any).google = originalGoogle;
+      googleWin.google = originalGoogle;
     }
   });
 
@@ -226,9 +229,10 @@ describe('LoginPage Component', () => {
     vi.stubEnv('VITE_GOOGLE_CLIENT_ID', '');
     const requestAccessToken = vi.fn();
     const initTokenClient = vi.fn().mockReturnValue({ requestAccessToken });
-    const originalGoogle = (window as any).google;
+    const googleWin = window as GoogleWindow;
+    const originalGoogle = googleWin.google;
     const originalFetch = global.fetch;
-    (window as any).google = { accounts: { oauth2: { initTokenClient } } };
+    googleWin.google = { accounts: { oauth2: { initTokenClient } } };
     global.fetch = vi.fn().mockResolvedValue({
       ok: true,
       json: async () => ({ google: true, google_client_id: 'backend-client-123.apps.googleusercontent.com' }),
@@ -247,7 +251,7 @@ describe('LoginPage Component', () => {
       });
     } finally {
       vi.unstubAllEnvs();
-      (window as any).google = originalGoogle;
+      googleWin.google = originalGoogle;
       global.fetch = originalFetch;
     }
   });

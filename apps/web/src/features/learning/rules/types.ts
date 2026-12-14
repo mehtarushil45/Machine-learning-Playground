@@ -23,7 +23,7 @@ export interface LearningProjectState {
 export interface HeadsUpTriggerResult {
   triggered: boolean
   message?: string
-  details?: Record<string, any>
+  details?: Record<string, unknown>
 }
 
 export interface HeadsUpRule {
@@ -46,7 +46,7 @@ export interface HeadsUpCard {
   message: string
   why_it_matters: string
   how_to_fix: string
-  details?: Record<string, any>
+  details?: Record<string, unknown>
   dismissed?: boolean
 }
 

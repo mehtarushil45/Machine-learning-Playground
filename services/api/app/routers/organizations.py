@@ -16,7 +16,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_db
 from app.rbac import require_permission, WorkspaceContext
-from app.rbac.workspace_context import get_workspace_context
 
 router = APIRouter(prefix="/organizations", tags=["Organizations (V7A)"])
 

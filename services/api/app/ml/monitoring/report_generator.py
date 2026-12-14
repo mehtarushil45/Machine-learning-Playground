@@ -27,26 +27,38 @@ def generate_drift_summary(drift_report: dict) -> str:
 
 
 def generate_performance_summary(performance_report: dict) -> str:
-    degradation = performance_report.get("performance_degraded", False)
-    metrics = performance_report.get("metrics", {})
-    baseline = performance_report.get("baseline", {})
-    
+    degradation = bool(
+        performance_report.get("performance_degraded")
+        or performance_report.get("degradation_detected")
+    )
+    metrics = performance_report.get("metrics") or {}
+    baseline = performance_report.get("baseline") or {}
+    primary_metric = performance_report.get("primary_metric_name", "accuracy")
+    current_val = metrics.get(primary_metric)
+    baseline_val = baseline.get(primary_metric)
+
+    if degradation and current_val is not None and baseline_val is not None:
+        diff = float(current_val) - float(baseline_val)
+        return f"Performance degraded: {primary_metric} dropped from {float(baseline_val):.2f} to {float(current_val):.2f} ({diff:+.2f})."
     if degradation:
-        primary_metric = performance_report.get("primary_metric_name", "accuracy")
-        current_val = metrics.get(primary_metric, 0)
-        baseline_val = baseline.get(primary_metric, 0)
-        diff = current_val - baseline_val
-        return f"Performance degraded: {primary_metric} dropped from {baseline_val:.2f} to {current_val:.2f} ({diff:+.2f})."
-        
-    return f"Performance within acceptable bounds. Primary metric: {metrics.get(performance_report.get('primary_metric_name', 'accuracy'), 0):.2f}."
+        return f"Performance degraded for primary metric {primary_metric}."
+
+    val_display = f"{float(current_val):.2f}" if current_val is not None else "N/A"
+    return f"Performance within acceptable bounds. Primary metric ({primary_metric}): {val_display}."
 
 
 def generate_system_summary(system_report: dict) -> str:
-    latency = system_report.get("latency_stats", {}).get("p95", 0)
-    throughput = system_report.get("throughput_rpm", 0)
-    error_rate = system_report.get("error_rate_pct", 0)
-    
-    return f"Latency P95: {latency}ms (threshold: {system_report.get('latency_threshold', 500)}ms). Throughput: {throughput:.1f} rpm. Error rate: {error_rate:.1f}%."
+    latency_stats = system_report.get("latency_stats") or system_report.get("latency") or {}
+    p95 = latency_stats.get("p95")
+    if p95 is None:
+        p95 = latency_stats.get("p95_ms")
+    latency_display = f"{float(p95):.1f}ms" if p95 is not None else "N/A"
+    throughput = float(system_report.get("throughput_rpm") or 0.0)
+    err_pct = system_report.get("error_rate_pct")
+    if err_pct is None:
+        err_pct = float(system_report.get("error_rate") or 0.0) * 100.0
+
+    return f"Latency P95: {latency_display} (threshold: {system_report.get('latency_threshold', 500)}ms). Throughput: {throughput:.1f} rpm. Error rate: {float(err_pct):.1f}%."
 
 
 def generate_drift_recommendations(drift_report: dict) -> List[str]:
@@ -69,7 +81,7 @@ def generate_drift_recommendations(drift_report: dict) -> List[str]:
 
 def generate_performance_recommendations(performance_report: dict) -> List[str]:
     recs = []
-    if performance_report.get("performance_degraded"):
+    if performance_report.get("performance_degraded") or performance_report.get("degradation_detected"):
         metric = performance_report.get("primary_metric_name", "accuracy")
         recs.append(f"{metric.capitalize()} degraded. Consider model retraining or rollback.")
         
@@ -84,10 +96,11 @@ def generate_performance_recommendations(performance_report: dict) -> List[str]:
 
 def generate_system_recommendations(system_report: dict) -> List[str]:
     recs = []
-    if system_report.get("latency_breached"):
+    breached = system_report.get("thresholds_breached") or []
+    if system_report.get("latency_breached") or "LATENCY_P95_BREACH" in breached:
         recs.append("P95 latency exceeds threshold. Review model complexity or infrastructure.")
         
-    if system_report.get("error_rate_breached"):
+    if system_report.get("error_rate_breached") or "ERROR_RATE_BREACH" in breached:
         recs.append("Error rate elevated. Check prediction endpoint health.")
         
     if not recs:

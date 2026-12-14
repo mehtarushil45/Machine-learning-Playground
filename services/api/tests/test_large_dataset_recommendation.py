@@ -9,11 +9,9 @@ Verifies Milestone 1 deliverables:
 import time
 import numpy as np
 import pandas as pd
-import pytest
 
 from app.ml.recommendation_engine import (
     RecommendationConfig,
-    RecommendationConstraints,
     run_recommendation_benchmark,
 )
 
@@ -82,6 +80,7 @@ def test_12k_row_30_col_classification_recommendation_completes_within_budget():
         stage_callback=stage_cb,
     )
     elapsed = time.perf_counter() - start
+    assert elapsed > 0.0
 
     # 1. Verification of status and recommendation
     assert result.status == "completed", f"Benchmark failed: {result.limitations}"

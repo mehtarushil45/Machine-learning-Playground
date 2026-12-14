@@ -2,7 +2,6 @@
 
 import numpy as np
 import pandas as pd
-import pytest
 
 from app.ml.dataset_loader import DatasetContext
 from app.ml.problem_detector import (

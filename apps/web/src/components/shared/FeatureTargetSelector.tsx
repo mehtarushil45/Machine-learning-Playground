@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react';
 import { Search } from 'lucide-react';
 import type { Dataset, ColumnProfile } from '../../types/dataset';
+import { isColumnIdentifier } from '../../utils/columnUtils';
 
 export interface FeatureTargetSelectorProps {
   dataset: Dataset | null;
@@ -78,25 +79,6 @@ function TypePill({ type }: { type: string }) {
       {short}
     </span>
   );
-}
-
-export function isColumnIdentifier(colName: string, profiles?: ColumnProfile[]): boolean {
-  if (!colName) return false;
-  const lower = colName.toLowerCase().trim();
-  
-  // 1. Check profile type if available
-  if (profiles) {
-    const cp = profiles.find((c) => c.name === colName);
-    if (cp?.type === 'identifier') return true;
-  }
-  
-  // 2. Strict standard identifier keyword naming conventions
-  const idPatterns = [
-    /^(id|_id|student_id|user_id|customer_id|client_id|account_id|row_id|record_id|transaction_id|order_id|uuid|guid)$/i,
-    /_id$/i,
-    /id$/i,
-  ];
-  return idPatterns.some((pattern) => pattern.test(lower));
 }
 
 export function FeatureTargetSelector({

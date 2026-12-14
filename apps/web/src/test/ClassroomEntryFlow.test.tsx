@@ -1,7 +1,8 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ClassroomEntryView } from '../features/classrooms/ClassroomEntryView';
-import { JoinClassroomModal, normalizeCodeInput } from '../features/classrooms/JoinClassroomModal';
+import { JoinClassroomModal } from '../features/classrooms/JoinClassroomModal';
+import { normalizeCodeInput } from '../features/classrooms/classroomUtils';
 import { StudentDetailsModal } from '../features/classrooms/StudentDetailsModal';
 import { ClassroomRosterTab } from '../features/classrooms/ClassroomRosterTab';
 import { ParticipantInspectionModal } from '../features/classrooms/ParticipantInspectionModal';
@@ -13,7 +14,7 @@ vi.mock('@monaco-editor/react', () => ({
 }));
 
 vi.mock('../services/api', async () => {
-  const actual = await vi.importActual<any>('../services/api');
+  const actual = await vi.importActual<typeof import('../services/api')>('../services/api');
   return {
     ...actual,
     ClassroomService: {
@@ -45,7 +46,7 @@ describe('Classroom Entry & Management Flow (Parts B - G)', () => {
 
   describe('Part B: Entry Screen', () => {
     it('renders Create Classroom, Join Classroom, Resume Exam, and My Classrooms list', async () => {
-      (ClassroomService.listMyClassrooms as any).mockResolvedValue({
+      vi.mocked(ClassroomService.listMyClassrooms).mockResolvedValue({
         owned: [
           {
             id: 'c-owned-1',
@@ -108,7 +109,7 @@ describe('Classroom Entry & Management Flow (Parts B - G)', () => {
     });
 
     it('previews classroom confirmation before joining and provides uniform error message on failure', async () => {
-      (ClassroomService.previewJoinCode as any).mockResolvedValue({
+      vi.mocked(ClassroomService.previewJoinCode).mockResolvedValue({
         id: 'c-123',
         name: 'CS401 Machine Learning Lab',
         course_id: 'CS401',
@@ -139,7 +140,7 @@ describe('Classroom Entry & Management Flow (Parts B - G)', () => {
     });
 
     it('displays uniform generic failure message when preview fails', async () => {
-      (ClassroomService.previewJoinCode as any).mockRejectedValue(
+      vi.mocked(ClassroomService.previewJoinCode).mockRejectedValue(
         new Error("Code not valid or the classroom isn't accepting students")
       );
 
@@ -162,7 +163,7 @@ describe('Classroom Entry & Management Flow (Parts B - G)', () => {
 
   describe('Part E: Student Details Gate & Locked State', () => {
     it('renders prefilled details form, requires fields, and shows privacy notice', async () => {
-      (ClassroomService.getMyDetails as any).mockResolvedValue({
+      vi.mocked(ClassroomService.getMyDetails).mockResolvedValue({
         classroom_id: 'c-1',
         classroom_name: 'CS401 Lab Exam',
         full_name: 'Rushil Mehta',
@@ -201,7 +202,7 @@ describe('Classroom Entry & Management Flow (Parts B - G)', () => {
     });
 
     it('disables input when exam is started and can_edit is false', async () => {
-      (ClassroomService.getMyDetails as any).mockResolvedValue({
+      vi.mocked(ClassroomService.getMyDetails).mockResolvedValue({
         classroom_id: 'c-1',
         classroom_name: 'CS401 Lab Exam',
         full_name: 'Rushil Mehta',
@@ -233,7 +234,7 @@ describe('Classroom Entry & Management Flow (Parts B - G)', () => {
 
   describe('Part G: Owner Paginated Roster and Controls', () => {
     it('renders paginated roster, join code badge, and export button', async () => {
-      (ClassroomService.getRosterPaginated as any).mockResolvedValue({
+      vi.mocked(ClassroomService.getRosterPaginated).mockResolvedValue({
         items: [
           {
             user_id: 'u-1',
@@ -283,7 +284,7 @@ describe('Classroom Entry & Management Flow (Parts B - G)', () => {
 
   describe('Part G3: Participant Inspection Modal', () => {
     it('does not render Run Reproducibility Audit button, allows keyboard entry for final score, and saves grade successfully', async () => {
-      (ClassroomService.inspectParticipant as any).mockResolvedValue({
+      vi.mocked(ClassroomService.inspectParticipant).mockResolvedValue({
         user_id: 'u-123',
         full_name: 'Priya Patel',
         enrollment_number: 'CS2026042',
@@ -296,7 +297,7 @@ describe('Classroom Entry & Management Flow (Parts B - G)', () => {
         timeline: [{ event: 'Exam Submitted', timestamp: new Date().toISOString() }],
         submission_id: 'sub-uuid-456',
       });
-      (ClassroomService.gradeParticipant as any).mockResolvedValue({
+      vi.mocked(ClassroomService.gradeParticipant).mockResolvedValue({
         message: 'Grade and feedback saved successfully.',
         score: 95.5,
         comments: 'Excellent model architecture!',

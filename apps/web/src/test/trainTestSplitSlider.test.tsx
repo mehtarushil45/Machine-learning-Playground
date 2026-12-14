@@ -4,6 +4,8 @@ import { render, screen, fireEvent, act } from '@testing-library/react';
 import { DatasetProfilerPage } from '../features/datasets/DatasetProfilerPage';
 import { ProjectProvider, useProject } from '../providers/ProjectContext';
 import { fetchTrainingOptions } from '../services/jobService';
+import type { Dataset } from '../types/dataset';
+import type { TrainingOptions } from '../types/job';
 
 // Mock jobService
 vi.mock('../services/jobService', () => ({
@@ -85,7 +87,7 @@ describe('Page 1 Test Split Slider & Panel 4 Regression Tests', { timeout: 20000
     const Initializer = () => {
       const { setDataset, setSelectedTarget, setSelectedFeatures, setTrainingConfig } = useProject();
       React.useEffect(() => {
-        setDataset(mockDataset as any);
+        setDataset(mockDataset as Dataset);
         setSelectedTarget('passed');
         setSelectedFeatures(['feature1', 'feature2']);
         if (initialSplit !== undefined) {
@@ -214,11 +216,11 @@ describe('Page 1 Test Split Slider & Panel 4 Regression Tests', { timeout: 20000
   });
 
   it('preserves user modified split ratio against late async fetchTrainingOptions resolution', async () => {
-    let resolveOptions: any;
-    const delayedPromise = new Promise((resolve) => {
+    let resolveOptions!: (value: TrainingOptions) => void;
+    const delayedPromise = new Promise<TrainingOptions>((resolve) => {
       resolveOptions = resolve;
     });
-    vi.mocked(fetchTrainingOptions).mockReturnValueOnce(delayedPromise as any);
+    vi.mocked(fetchTrainingOptions).mockReturnValueOnce(delayedPromise);
 
     renderProfilerWithDataset();
 
@@ -234,6 +236,7 @@ describe('Page 1 Test Split Slider & Panel 4 Regression Tests', { timeout: 20000
         algorithms: [{ key: 'logistic_regression', display_name: 'Logistic Regression', task_type: 'classification' }],
         scalers: [{ key: 'standard_scaler', display_name: 'Standard Scaler' }],
         imputers: [{ key: 'median', display_name: 'Median Imputer' }],
+        default_cv_folds: 5,
         default_train_test_split: 0.8,
         min_train_test_split: 0.5,
         max_train_test_split: 0.95,

@@ -40,6 +40,9 @@ SCALER_ALIASES = {
     "min_max": "min_max_scaler",
     "robust": "robust_scaler",
     "maxabs": "max_abs_scaler",
+    "normalizer": "normalizer",
+    "norm": "normalizer",
+    "l2": "normalizer",
 }
 
 

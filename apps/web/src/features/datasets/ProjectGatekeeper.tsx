@@ -28,6 +28,7 @@ import { useProject } from '../../providers/ProjectContext';
 import { parseCsvFile } from '../../services/csvService';
 import { validateCsvFile } from '../../utils/validation';
 import { computeClientProfile } from '../../services/profilerService';
+import { extractErrorMessage } from '../../utils/errorUtils';
 import { apiClient } from '../../services/apiClient';
 import type { Dataset, DatasetProfile, Row } from '../../types/dataset';
 
@@ -995,18 +996,21 @@ export function ProjectGatekeeper({
           apiClient.get<DatasetProfile>(`/datasets/${item.datasetId}/profile`).catch(() => null),
           apiClient.get<{ rows: Row[]; columns?: string[] }>(`/datasets/${item.datasetId}/preview?limit=100`).catch(() => null),
         ]);
-        const cols = previewRes?.columns || profile?.columns?.map((c) => c.name) || ['feature_1', 'feature_2', 'target'];
+        const cols = previewRes?.columns || profile?.columns?.map((c) => c.name);
+        if (!cols || cols.length === 0) {
+          throw new Error('Could not load dataset metadata from server.');
+        }
         const rows = previewRes?.rows || [];
         setPendingDataset({
           fileName: item.fileName,
           datasetId: item.datasetId,
           rows: rows,
           columns: cols,
-          rowCount: profile?.row_count || rows.length || 100,
+          rowCount: profile?.row_count ?? rows.length,
           profile: profile || undefined,
         });
-      } catch (err: any) {
-        setError(err?.message || 'Could not load dataset from server.');
+      } catch (err: unknown) {
+        setError(extractErrorMessage(err, 'Could not load dataset from server.'));
       } finally {
         setIsProcessing(false);
       }

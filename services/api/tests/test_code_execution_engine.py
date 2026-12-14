@@ -24,7 +24,6 @@ from app.services.code_execution_service import (
     start_execution,
     get_execution,
     stop_execution,
-    list_executions,
     _ALLOWED_ENV_VARS,
 )
 
@@ -235,7 +234,7 @@ print("KEYS:" + ",".join(sorted(os.environ.keys())))
     assert final.status == "completed"
     assert "KEYS:" in final.stdout
 
-    output_line = [l for l in final.stdout.splitlines() if l.startswith("KEYS:")][0]
+    output_line = [line for line in final.stdout.splitlines() if line.startswith("KEYS:")][0]
     keys_in_subprocess = output_line.replace("KEYS:", "").split(",")
 
     assert "DATABASE_URL" not in keys_in_subprocess

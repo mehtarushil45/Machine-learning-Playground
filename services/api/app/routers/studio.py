@@ -6,9 +6,9 @@ Base path: /api/v1/studio
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse
 
 from app.studio.dsl_engine import (
@@ -16,7 +16,6 @@ from app.studio.dsl_engine import (
     build_deployment_dsl,
     build_experiment_dsl,
     build_monitoring_dsl,
-    build_pipeline_dsl,
     build_workspace_dsl,
     export_dsl_json,
     export_dsl_yaml,

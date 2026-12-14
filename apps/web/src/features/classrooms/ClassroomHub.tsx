@@ -45,16 +45,20 @@ import {
   type LabSubmitResponse,
   type SubmissionDashboardItem,
   type ClassroomSummary,
+  type ClassroomAssignmentItem,
+  type DeploymentPredictResponse,
   type ExamViolationReport,
+  type ScalarValue,
   CodeExecutionService,
 } from '../../services/api';
+import { extractErrorMessage } from '../../utils/errorUtils';
 import { ClassroomEntryView } from './ClassroomEntryView';
 import { ClassroomRosterTab } from './ClassroomRosterTab';
 import { ExamLobbyView } from './ExamLobbyView';
 import { StudentDetailsModal } from './StudentDetailsModal';
 import { MonacoCodeStudioEditor } from '../pipelines/MonacoCodeStudioEditor';
 import { AICopilotDrawer, type ChatMessage } from '../../components/shared/AICopilotDrawer';
-import { AuthContext } from '../../providers/AuthContext';
+import { AuthContext } from '../../providers/authContextStore';
 import { useOptionalProject } from '../../providers/ProjectContext';
 import { useLearning, PanelLearningCollapsible } from '../learning';
 import { useSafeExamBrowser } from './hooks/useSafeExamBrowser';
@@ -119,14 +123,20 @@ export interface ClassroomHubProps {
   initialView?: 'entry' | 'instructor' | 'student' | 'lobby' | 'classroom';
   /** Called whenever exam lockdown is activated/released — parent can hide sidebar */
   onExamLockChange?: (locked: boolean) => void;
+  onNavigateToLogin?: () => void;
 }
 
-export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initialView, onExamLockChange }) => {
+export const ClassroomHub: React.FC<ClassroomHubProps> = ({
+  onShowToast,
+  initialView,
+  onExamLockChange,
+  onNavigateToLogin,
+}) => {
   const authCtx = useContext(AuthContext);
   const user = authCtx?.user;
   const project = useOptionalProject();
   const projectDataset = project?.dataset;
-  const activeDatasetId = projectDataset?.fileName || projectDataset?.datasetId;
+  const activeDatasetId = projectDataset?.datasetId || projectDataset?.fileName;
 
   // Role Detection: faculty, lab coordinator, admin can view Instructor Side
   const isFacultyRole = useMemo(() => {
@@ -143,14 +153,14 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
   const [detailsClassroomId, setDetailsClassroomId] = useState<string | null>(null);
 
   // Classroom Dashboard (student view): assignments list
-  const [classroomAssignments, setClassroomAssignments] = useState<any[]>([]);
+  const [classroomAssignments, setClassroomAssignments] = useState<ClassroomAssignmentItem[]>([]);
   const [isLoadingClassroomAssignments, setIsLoadingClassroomAssignments] = useState(false);
-  const [selectedClassroomAssignment, setSelectedClassroomAssignment] = useState<any | null>(null);
+  const [selectedClassroomAssignment, setSelectedClassroomAssignment] = useState<ClassroomAssignmentItem | null>(null);
 
   // Instructor Tabs: 'submissions' | 'create-assignment' | 'roster' | 'curriculum'
   const [instructorTab, setInstructorTab] = useState<'submissions' | 'create-assignment' | 'roster' | 'curriculum'>('submissions');
-  const [selectedAssignment, setSelectedAssignment] = useState<any | null>(null);
-  const [curriculumAssignments, setCurriculumAssignments] = useState<any[]>([]);
+  const [selectedAssignment, setSelectedAssignment] = useState<ClassroomAssignmentItem | null>(null);
+  const [curriculumAssignments, setCurriculumAssignments] = useState<ClassroomAssignmentItem[]>([]);
   const [curriculumAssignmentsSummary, setCurriculumAssignmentsSummary] = useState<Record<string, { totalSubmissions: number; avgScore: number; passedCount: number }>>({});
   const [isLoadingCurriculum, setIsLoadingCurriculum] = useState(false);
 
@@ -172,9 +182,9 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
   const [isDeploying, setIsDeploying] = useState(false);
 
   // Live Test Playground inputs & prediction
-  const [testInputs, setTestInputs] = useState<Record<string, any>>({});
+  const [testInputs, setTestInputs] = useState<Record<string, ScalarValue | undefined>>({});
   const [isPredicting, setIsPredicting] = useState(false);
-  const [predictionResult, setPredictionResult] = useState<any | null>(null);
+  const [predictionResult, setPredictionResult] = useState<DeploymentPredictResponse | null>(null);
 
   // Automated Rubric Evaluation Benchmark
   const [isEvaluating, setIsEvaluating] = useState(false);
@@ -200,7 +210,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
   const [sebFlagged, setSebFlagged] = useState(false);
   // Post-submit release confirm: lockdown stays until student explicitly dismisses
   const [showSebReleaseModal, setShowSebReleaseModal] = useState(false);
-  const [pendingReceipt, setPendingReceipt] = useState<any>(null);
+  const [pendingReceipt, setPendingReceipt] = useState<LabSubmitResponse | null>(null);
 
   // AI Copilot State (Server Enforced)
   const [isCopilotOpen, setIsCopilotOpen] = useState(false);
@@ -208,7 +218,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
   const [isCopilotThinking, setIsCopilotThinking] = useState(false);
 
   // Instructor State: Classrooms, Submissions
-  const [classrooms, setClassrooms] = useState<any[]>([]);
+  const [classrooms, setClassrooms] = useState<ClassroomSummary[]>([]);
   const [selectedClassroomId, setSelectedClassroomId] = useState<string>('');
   const [submissions, setSubmissions] = useState<SubmissionDashboardItem[]>([]);
   const [isLoadingInstructor, setIsLoadingInstructor] = useState(false);
@@ -222,33 +232,36 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
   const [serverPreview, setServerPreview] = useState<{
     file_name: string;
     columns: string[];
-    rows: Record<string, any>[];
+    rows: Record<string, ScalarValue>[];
     row_count: number;
   } | null>(null);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
 
   // Load preview data when active exam changes or preview modal opens
   useEffect(() => {
-    setServerPreview(null);
-    if (!selectedExamId || typeof ClassroomService.getExamDatasetPreview !== 'function') return;
-
     let mounted = true;
-    setIsLoadingPreview(true);
-    const previewPromise = ClassroomService.getExamDatasetPreview(selectedExamId);
-    if (previewPromise && typeof previewPromise.then === 'function') {
-      previewPromise
-        .then((data) => {
-          if (mounted && data) setServerPreview(data);
-        })
-        .catch((err) => {
-          console.debug('Dataset preview fetch error:', err);
-        })
-        .finally(() => {
-          if (mounted) setIsLoadingPreview(false);
-        });
-    } else {
-      setIsLoadingPreview(false);
-    }
+    Promise.resolve().then(() => {
+      if (!mounted) return;
+      setServerPreview(null);
+      if (!selectedExamId || typeof ClassroomService.getExamDatasetPreview !== 'function') return;
+
+      setIsLoadingPreview(true);
+      const previewPromise = ClassroomService.getExamDatasetPreview(selectedExamId);
+      if (previewPromise && typeof previewPromise.then === 'function') {
+        previewPromise
+          .then((data) => {
+            if (mounted && data) setServerPreview(data);
+          })
+          .catch((err) => {
+            console.debug('Dataset preview fetch error:', err);
+          })
+          .finally(() => {
+            if (mounted) setIsLoadingPreview(false);
+          });
+      } else {
+        setIsLoadingPreview(false);
+      }
+    });
 
     return () => {
       mounted = false;
@@ -259,17 +272,20 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
   useEffect(() => {
     if (!showDataPreview || !selectedExamId || serverPreview) return;
     let mounted = true;
-    setIsLoadingPreview(true);
-    ClassroomService.getExamDatasetPreview(selectedExamId)
-      .then((data) => {
-        if (mounted && data) setServerPreview(data);
-      })
-      .catch((err) => {
-        console.debug('Dataset preview fetch error:', err);
-      })
-      .finally(() => {
-        if (mounted) setIsLoadingPreview(false);
-      });
+    Promise.resolve().then(() => {
+      if (!mounted) return;
+      setIsLoadingPreview(true);
+      ClassroomService.getExamDatasetPreview(selectedExamId)
+        .then((data) => {
+          if (mounted && data) setServerPreview(data);
+        })
+        .catch((err) => {
+          console.debug('Dataset preview fetch error:', err);
+        })
+        .finally(() => {
+          if (mounted) setIsLoadingPreview(false);
+        });
+    });
 
     return () => {
       mounted = false;
@@ -315,13 +331,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
   const [newAssignmentStartDate, setNewAssignmentStartDate] = useState('');
   const [newAssignmentEndDate, setNewAssignmentEndDate] = useState('');
   const [newAssignmentType, setNewAssignmentType] = useState('classification');
-  const [newAssignmentDataset, setNewAssignmentDataset] = useState(activeDatasetId || '');
-
-  useEffect(() => {
-    if (activeDatasetId) {
-      setNewAssignmentDataset(activeDatasetId);
-    }
-  }, [activeDatasetId]);
+  const newAssignmentDataset = activeDatasetId || '';
 
   // Helper: Format ISO date string for display
   const formatExamDate = useCallback((dateStr?: string | null): string => {
@@ -353,11 +363,28 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
   const { setLearningAidsAllowed } = useLearning();
 
   const eventSourceRef = useRef<EventSource | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
   const terminalEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
+      if (pollTimerRef.current) {
+        clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // ── Safe Exam Browser Hook & Proctor Security Monitoring ───────────────────
   const studentDisplayName = authCtx?.user?.full_name || authCtx?.user?.email?.split('@')[0] || 'Active Student';
-  const studentEmail = authCtx?.user?.email || 'student@university.edu';
+  const studentEmail = authCtx?.user?.email || '';
 
   const seb = useSafeExamBrowser(
     examLocked,
@@ -393,7 +420,9 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
         const stored = JSON.parse(localStorage.getItem(storageKey) || '[]');
         stored.unshift(violationPayload);
         localStorage.setItem(storageKey, JSON.stringify(stored.slice(0, 50)));
-      } catch {}
+      } catch {
+        // ignore localStorage errors
+      }
 
       window.dispatchEvent(new CustomEvent('ml-exam-proctor-alert', { detail: violationPayload }));
 
@@ -455,7 +484,11 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
   // Sync recent violations from backend when entering instructor mode or switching classrooms
   useEffect(() => {
     const targetCid = activeClassroom?.id || selectedClassroomId;
-    if (viewMode === 'instructor') {
+    if (viewMode !== 'instructor') return;
+    let cancelled = false;
+
+    Promise.resolve().then(() => {
+      if (cancelled) return;
       if (!targetCid) {
         setProctorAlerts([]);
         return;
@@ -467,13 +500,15 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
         if (Array.isArray(localAlerts)) {
           initialAlerts = localAlerts.filter((a: ExamViolationReport) => a.classroom_id === targetCid);
         }
-      } catch {}
+      } catch {
+        /* ignore corrupt proctor alert cache */
+      }
       // Reset immediately to the specific classroom's local alerts to avoid cross-contamination
       setProctorAlerts(initialAlerts);
 
       ClassroomService.getRecentViolations?.(targetCid)
         .then((remoteAlerts) => {
-          if (Array.isArray(remoteAlerts)) {
+          if (!cancelled && Array.isArray(remoteAlerts)) {
             const filteredRemote = remoteAlerts.filter((a) => a.classroom_id === targetCid);
             setProctorAlerts((prev) => {
               const combined = [...filteredRemote, ...prev.filter((a) => a.classroom_id === targetCid)];
@@ -487,13 +522,27 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
           }
         })
         .catch(() => {});
-    }
+    });
+
+    return () => {
+      cancelled = true;
+    };
   }, [viewMode, activeClassroom?.id, selectedClassroomId]);
 
   // Notify parent (App) whenever lockdown state changes so sidebar can be hidden
   useEffect(() => {
     onExamLockChange?.(examLocked);
   }, [examLocked, onExamLockChange]);
+
+  const selectedExamIdRef = useRef(selectedExamId);
+  useEffect(() => {
+    selectedExamIdRef.current = selectedExamId;
+  }, [selectedExamId]);
+
+  const onShowToastRef = useRef(onShowToast);
+  useEffect(() => {
+    onShowToastRef.current = onShowToast;
+  }, [onShowToast]);
 
   // 1. Initial Load: Exams & Student Session
   useEffect(() => {
@@ -505,7 +554,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
         if (mounted) {
           setExams(data);
           if (data.length > 0) {
-            const initial = data.find((e) => e.id === selectedExamId) || data[0];
+            const initial = data.find((e) => e.id === selectedExamIdRef.current) || data[0];
             setActiveExam(initial);
             setSelectedExamId(initial.id);
             setCode('');
@@ -519,7 +568,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
                 try {
                   const depData = await ClassroomService.getLabDeployment(initial.id);
                   if (depData) {
-                    setDeployment(depData as any);
+                    setDeployment(depData);
                     if (depData.sample_inputs && Object.keys(depData.sample_inputs).length > 0) {
                       setTestInputs(depData.sample_inputs);
                     }
@@ -532,9 +581,9 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
                 setSubmissionReceipt({
                   submission_id: sess.submission_receipt.submission_id || 'sub-locked',
                   status: 'SUBMITTED',
-                  grade_score: sess.grade_score || 85.0,
-                  percentage: sess.grade_score || 85.0,
-                  passed: (sess.grade_score || 0) >= 60.0,
+                  grade_score: sess.grade_score ?? 0,
+                  percentage: sess.grade_score ?? 0,
+                  passed: (sess.grade_score ?? 0) >= 60.0,
                   submitted_at: sess.submitted_at || new Date().toISOString(),
                   code_sha256: sess.submission_receipt.code_sha256,
                   model_sha256: sess.submission_receipt.model_sha256,
@@ -548,8 +597,8 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
             }
           }
         }
-      } catch (err: any) {
-        onShowToast?.('Failed to load lab exams', err.message, 'error');
+      } catch (err: unknown) {
+        onShowToastRef.current?.('Failed to load lab exams', extractErrorMessage(err), 'error');
       } finally {
         if (mounted) setIsLoadingExams(false);
       }
@@ -558,7 +607,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
     return () => {
       mounted = false;
     };
-  }, [activeDatasetId]);
+  }, [activeDatasetId, setLearningAidsAllowed]);
 
   // 2. Load Instructor Data
   const loadInstructorData = useCallback(async () => {
@@ -569,7 +618,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
 
       // Prefer activeClassroom (the one the instructor clicked into), otherwise fall back to first
       const activeCls =
-        (activeClassroom && clsList.find((c: any) => c.id === activeClassroom.id)) ||
+        (activeClassroom && clsList.find((c) => c.id === activeClassroom.id)) ||
         clsList[0];
 
       if (activeCls) {
@@ -579,7 +628,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
         setCurriculumAssignments(asgnList || []);
 
         if (asgnList.length > 0) {
-          const asgnToSelect = selectedAssignment && asgnList.some((a: any) => a.id === selectedAssignment.id)
+          const asgnToSelect = selectedAssignment && asgnList.some((a) => a.id === selectedAssignment.id)
             ? selectedAssignment
             : asgnList[0];
           setSelectedAssignment(asgnToSelect);
@@ -590,7 +639,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
           setSelectedAssignment(null);
         }
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.debug('Instructor data fetch notice:', err);
     } finally {
       setIsLoadingInstructor(false);
@@ -599,8 +648,10 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
 
   // Load assignments when in classroom view mode
   useEffect(() => {
+    if (viewMode !== 'classroom') return;
     let mounted = true;
-    if (viewMode === 'classroom') {
+    Promise.resolve().then(() => {
+      if (!mounted) return;
       const cid = activeClassroom?.id || selectedClassroomId;
       setIsLoadingClassroomAssignments(true);
       ClassroomService.listAssignments(cid || undefined)
@@ -613,7 +664,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
         .finally(() => {
           if (mounted) setIsLoadingClassroomAssignments(false);
         });
-    }
+    });
     return () => {
       mounted = false;
     };
@@ -630,14 +681,14 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
 
       const summaryMap: Record<string, { totalSubmissions: number; avgScore: number; passedCount: number }> = {};
       await Promise.all(
-        asgns.map(async (asgn: any) => {
+        asgns.map(async (asgn) => {
           try {
             const subs = await ClassroomService.getSubmissions(asgn.id).catch(() => []);
-            const validScores = subs.filter((s: any) => s.grade_score !== null && s.grade_score !== undefined);
-            const sumScore = validScores.reduce((acc: number, s: any) => acc + (s.grade_score || 0), 0);
+            const validScores = subs.filter((s) => s.grade_score !== null && s.grade_score !== undefined);
+            const sumScore = validScores.reduce((acc: number, s) => acc + (s.grade_score || 0), 0);
             const avg = validScores.length > 0 ? Math.round((sumScore / validScores.length) * 10) / 10 : 0;
             const passingScore = asgn.rubric?.passing_score_percentage ?? 60.0;
-            const passed = subs.filter((s: any) => (s.grade_score ?? 0) >= passingScore).length;
+            const passed = subs.filter((s) => (s.grade_score ?? 0) >= passingScore).length;
 
             summaryMap[asgn.id] = {
               totalSubmissions: subs.length,
@@ -650,7 +701,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
         })
       );
       setCurriculumAssignmentsSummary(summaryMap);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error('Failed to load curriculum progress:', err);
     } finally {
       setIsLoadingCurriculum(false);
@@ -658,9 +709,14 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
   }, [selectedClassroomId, activeClassroom?.id, classrooms]);
 
   useEffect(() => {
-    if (viewMode === 'instructor') {
-      loadInstructorData();
-    }
+    if (viewMode !== 'instructor') return;
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) void loadInstructorData();
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [viewMode, loadInstructorData]);
 
   // 3. Switch Exam Handler
@@ -690,7 +746,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
         try {
           const depData = await ClassroomService.getLabDeployment(examId);
           if (depData) {
-            setDeployment(depData as any);
+            setDeployment(depData);
             if (depData.sample_inputs && Object.keys(depData.sample_inputs).length > 0) {
               setTestInputs(depData.sample_inputs);
             }
@@ -703,9 +759,9 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
         setSubmissionReceipt({
           submission_id: sess.submission_receipt.submission_id || 'sub-locked',
           status: 'SUBMITTED',
-          grade_score: sess.grade_score || 85.0,
-          percentage: sess.grade_score || 85.0,
-          passed: (sess.grade_score || 0) >= 60.0,
+          grade_score: sess.grade_score ?? 0,
+          percentage: sess.grade_score ?? 0,
+          passed: (sess.grade_score ?? 0) >= 60.0,
           submitted_at: sess.submitted_at || new Date().toISOString(),
           code_sha256: sess.submission_receipt.code_sha256,
           model_sha256: sess.submission_receipt.model_sha256,
@@ -724,7 +780,9 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
     if (!selectedExamId || submissionReceipt || !code) return;
     try {
       localStorage.setItem(`ml_classroom_draft_${selectedExamId}`, code);
-    } catch {}
+    } catch {
+      // ignore localStorage errors
+    }
     const timer = setTimeout(async () => {
       try {
         const res = await ClassroomService.saveDraft(selectedExamId, code);
@@ -814,8 +872,10 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
         let attempts = 0;
         const maxAttempts = 15;
         const poll = async () => {
+          if (!isMountedRef.current) return;
           try {
             const result = await CodeExecutionService.getResult(exec.exec_id);
+            if (!isMountedRef.current) return;
             if (result.status === 'completed') {
               executionFinished = true;
               setIsExecuting(false);
@@ -845,21 +905,22 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
             }
 
             attempts++;
-            if (attempts < maxAttempts) {
-              setTimeout(poll, 600);
+            if (attempts < maxAttempts && isMountedRef.current) {
+              pollTimerRef.current = setTimeout(poll, 600);
             } else {
               setIsExecuting(false);
             }
           } catch {
-            setIsExecuting(false);
+            if (isMountedRef.current) setIsExecuting(false);
           }
         };
         poll();
       };
-    } catch (err: any) {
+    } catch (err: unknown) {
       setIsExecuting(false);
-      setOutputLines((prev) => [...prev, `[Fatal Error] ${err.message}`]);
-      onShowToast?.('Execution Error', err.message, 'error');
+      const errMsg = extractErrorMessage(err);
+      setOutputLines((prev) => [...prev, `[Fatal Error] ${errMsg}`]);
+      onShowToast?.('Execution Error', errMsg, 'error');
     }
   };
 
@@ -897,8 +958,8 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
           `[Deployment Created] Endpoint active: ${depRes.endpoint_path}`,
         ]);
       }
-    } catch (err: any) {
-      const errMsg = err.message || 'Could not instantiate serving slot.';
+    } catch (err: unknown) {
+      const errMsg = extractErrorMessage(err, 'Could not instantiate serving slot.');
       onShowToast?.('Deployment Failed', errMsg, 'error');
       setOutputLines((prev) => [...prev, `[Deployment Error] ${errMsg}`]);
     } finally {
@@ -913,10 +974,9 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
     setPredictionResult(null);
     try {
       // Coerce inputs according to deployment schema types and expected features
-      const formattedInputs: Record<string, any> = {};
-      const depAny = deployment as any;
-      const expectedKeys = depAny.feature_columns?.length
-        ? depAny.feature_columns
+      const formattedInputs: Record<string, ScalarValue> = {};
+      const expectedKeys = deployment.feature_columns?.length
+        ? deployment.feature_columns
         : Object.keys(deployment.input_schema || deployment.sample_inputs || testInputs);
 
       for (const k of expectedKeys) {
@@ -944,8 +1004,8 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
 
       const res = await ClassroomService.predictModel(selectedExamId, deployment.deployment_id, formattedInputs);
       setPredictionResult(res);
-    } catch (err: any) {
-      onShowToast?.('Inference Error', err.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Inference Error', extractErrorMessage(err), 'error');
     } finally {
       setIsPredicting(false);
     }
@@ -966,8 +1026,8 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
       } else {
         onShowToast?.('Benchmark Incomplete', `Score: ${res.score}/${res.max_score}. Review criteria details.`, 'info');
       }
-    } catch (err: any) {
-      onShowToast?.('Evaluation Failed', err.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Evaluation Failed', extractErrorMessage(err), 'error');
     } finally {
       setIsEvaluating(false);
     }
@@ -1000,8 +1060,8 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
       if (examLocked) {
         setShowSebReleaseModal(true);
       }
-    } catch (err: any) {
-      const errMsg = err.message || 'Submission failed.';
+    } catch (err: unknown) {
+      const errMsg = extractErrorMessage(err, 'Submission failed.');
       onShowToast?.('Submission Error', errMsg, 'error');
       setOutputLines((prev) => [...prev, `[Submission Error] ${errMsg}`]);
     } finally {
@@ -1018,6 +1078,8 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
       setDeployment(null);
       setEvaluationResult(null);
       setPredictionResult(null);
+      setSebFlagged(false);
+      seb.release();
       setCode('');
       setOutputLines((prev) => [
         ...prev,
@@ -1025,8 +1087,8 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
         `[Session Reset] Lab exam unlocked. Ready for implementation.`,
       ]);
       onShowToast?.('Lab Exam Unlocked', 'Session reset to active. You can now edit code, run, deploy, and evaluate.', 'success');
-    } catch (err: any) {
-      onShowToast?.('Reset Failed', err.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Reset Failed', extractErrorMessage(err), 'error');
     }
   };
 
@@ -1043,8 +1105,8 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
       const res = await ClassroomService.copilotAsk(selectedExamId, textToSend, code);
       const assistantMsg: ChatMessage = { id: `a-${Date.now()}`, role: 'assistant', text: res.reply };
       setCopilotChat((prev) => [...prev, assistantMsg]);
-    } catch (err: any) {
-      const errReply = err.message || 'Copilot query blocked by server policy.';
+    } catch (err: unknown) {
+      const errReply = extractErrorMessage(err, 'Copilot query blocked by server policy.');
       setCopilotChat((prev) => [
         ...prev,
         { id: `err-${Date.now()}`, role: 'assistant', text: `🛑 [Server Policy] ${errReply}` },
@@ -1067,16 +1129,17 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
       });
       onShowToast?.('Grade & Feedback Recorded', `Updated score to ${manualScore}/100.`, 'success');
       setGradingSubmission(null);
-      // Refresh submissions
+      // Refresh submissions for the active selected assignment
       if (selectedClassroomId) {
         const asgns = await ClassroomService.listAssignments(selectedClassroomId);
-        if (asgns.length > 0) {
-          const updatedSubs = await ClassroomService.getSubmissions(asgns[0].id);
+        const targetAssignmentId = selectedAssignment?.id || asgns[0]?.id;
+        if (targetAssignmentId) {
+          const updatedSubs = await ClassroomService.getSubmissions(targetAssignmentId);
           setSubmissions(updatedSubs);
         }
       }
-    } catch (err: any) {
-      onShowToast?.('Grade Update Failed', err.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Grade Update Failed', extractErrorMessage(err), 'error');
     } finally {
       setIsSavingGrade(false);
     }
@@ -1121,8 +1184,8 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
       setInstructorTab('curriculum');
       loadInstructorData();
       loadCurriculumProgress();
-    } catch (err: any) {
-      onShowToast?.('Failed to Create Assignment', err.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Failed to Create Assignment', extractErrorMessage(err), 'error');
     }
   };
 
@@ -1166,6 +1229,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
             setSelectedClassroomId(resumeInfo.classroom_id);
             setViewMode('student');
           }}
+          onNavigateToLogin={onNavigateToLogin}
           onShowToast={onShowToast}
         />
         {detailsClassroomId && (
@@ -1332,7 +1396,9 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
                       try {
                         latestExams = await ClassroomService.listExams();
                         setExams(latestExams);
-                      } catch {}
+                      } catch {
+                        /* fallback to cached exams */
+                      }
                       let targetExam = latestExams.find((e) => e.id === examId || e.id.includes(selectedClassroomAssignment.id));
                       if (!targetExam) {
                         try {
@@ -1341,41 +1407,47 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
                             targetExam = fetched;
                             setExams([...latestExams, fetched]);
                           }
-                        } catch {}
+                        } catch {
+                          /* handled below when targetExam is missing */
+                        }
                       }
-                      const finalExam = targetExam || (latestExams.length > 0 ? latestExams[0] : null);
-                      if (finalExam) {
-                        setActiveExam(finalExam);
-                        setSelectedExamId(finalExam.id);
-                        setCode('');
-                        setServerPreview(null);
-                        setLearningAidsAllowed(finalExam.learning_aids_enabled ?? true);
-                        setDeployment(null);
-                        setTestInputs({});
-                        setRegisteredModelId(null);
-                        setEvaluationResult(null);
-                        setPredictionResult(null);
-                        setSubmissionReceipt(null);
-                        setOutputLines([`[System] Workspace opened for ${finalExam.title}.`]);
-                        try {
-                          const sess = await ClassroomService.getSession(finalExam.id);
-                          if (sess?.code_draft) setCode(sess.code_draft);
-                          if (sess?.status === 'SUBMITTED' && sess?.submission_receipt) {
-                            setSubmissionReceipt({
-                              submission_id: sess.submission_receipt.submission_id || 'sub-locked',
-                              status: 'SUBMITTED',
-                              grade_score: sess.grade_score || 85.0,
-                              percentage: sess.grade_score || 85.0,
-                              passed: (sess.grade_score || 0) >= 60.0,
-                              submitted_at: sess.submitted_at || new Date().toISOString(),
-                              code_sha256: sess.submission_receipt.code_sha256,
-                              model_sha256: sess.submission_receipt.model_sha256,
-                              rubric_snapshot: sess.submission_receipt.rubric_snapshot,
-                              guardrail_flags: sess.submission_receipt.guardrail_flags || [],
-                              message: 'Exam submission locked.',
-                            });
-                          }
-                        } catch {}
+                      if (!targetExam) {
+                        onShowToast?.('Exam Unavailable', 'The requested lab exam could not be loaded.', 'error');
+                        return;
+                      }
+                      const finalExam = targetExam;
+                      setActiveExam(finalExam);
+                      setSelectedExamId(finalExam.id);
+                      setCode('');
+                      setServerPreview(null);
+                      setLearningAidsAllowed(finalExam.learning_aids_enabled ?? true);
+                      setDeployment(null);
+                      setTestInputs({});
+                      setRegisteredModelId(null);
+                      setEvaluationResult(null);
+                      setPredictionResult(null);
+                      setSubmissionReceipt(null);
+                      setOutputLines([`[System] Workspace opened for ${finalExam.title}.`]);
+                      try {
+                        const sess = await ClassroomService.getSession(finalExam.id);
+                        if (sess?.code_draft) setCode(sess.code_draft);
+                        if (sess?.status === 'SUBMITTED' && sess?.submission_receipt) {
+                          setSubmissionReceipt({
+                            submission_id: sess.submission_receipt.submission_id || 'sub-locked',
+                            status: 'SUBMITTED',
+                            grade_score: sess.grade_score ?? 0,
+                            percentage: sess.grade_score ?? 0,
+                            passed: (sess.grade_score ?? 0) >= 60.0,
+                            submitted_at: sess.submitted_at || new Date().toISOString(),
+                            code_sha256: sess.submission_receipt.code_sha256,
+                            model_sha256: sess.submission_receipt.model_sha256,
+                            rubric_snapshot: sess.submission_receipt.rubric_snapshot,
+                            guardrail_flags: sess.submission_receipt.guardrail_flags || [],
+                            message: 'Exam submission locked.',
+                          });
+                        }
+                      } catch {
+                        // ignore session restore failure
                       }
                     },
                   });
@@ -1518,7 +1590,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
               </div>
             ) : (
               <div className="space-y-3">
-                {classroomAssignments.map((asgn: any) => {
+                {classroomAssignments.map((asgn) => {
                   const rubric = asgn.rubric || {};
                   return (
                     <div
@@ -1705,7 +1777,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
                     <select
                       value={selectedAssignment?.id || ''}
                       onChange={async (e) => {
-                        const target = classroomAssignments.find((a: any) => a.id === e.target.value);
+                        const target = classroomAssignments.find((a) => a.id === e.target.value);
                         if (target) {
                           setSelectedAssignment(target);
                           setIsLoadingInstructor(true);
@@ -1719,7 +1791,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
                       }}
                       className="px-2.5 py-1 rounded-xl bg-[#1C1534] border border-[rgba(107,92,166,0.3)] text-xs font-bold text-[#00D4FF] focus:outline-none cursor-pointer"
                     >
-                      {classroomAssignments.map((a: any) => (
+                      {classroomAssignments.map((a) => (
                         <option key={a.id} value={a.id} className="bg-[#151026] text-white">
                           {a.title}
                         </option>
@@ -2160,11 +2232,11 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
             <ClassroomRosterTab
               classroom={
                 activeClassroom || {
-                  id: selectedClassroomId || (classrooms[0] as any)?.id || 'cls-default',
-                  name: (activeClassroom as any)?.name || (classrooms[0] as any)?.name || 'University Lab Section',
-                  course_id: (activeClassroom as any)?.course_id || (classrooms[0] as any)?.course_id,
-                  join_code: (activeClassroom as any)?.join_code || (classrooms[0] as any)?.join_code || 'LABEX1',
-                  join_code_active: (activeClassroom as any)?.join_code_active ?? true,
+                  id: selectedClassroomId || classrooms[0]?.id || 'cls-default',
+                  name: classrooms[0]?.name || 'University Lab Section',
+                  course_id: classrooms[0]?.course_id,
+                  join_code: classrooms[0]?.join_code || 'LABEX1',
+                  join_code_active: classrooms[0]?.join_code_active ?? true,
                 }
               }
               onShowToast={onShowToast}
@@ -2239,7 +2311,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {curriculumAssignments.map((asgn: any, idx: number) => {
+                  {curriculumAssignments.map((asgn, idx: number) => {
                     const stats = curriculumAssignmentsSummary[asgn.id] || { totalSubmissions: 0, avgScore: 0, passedCount: 0 };
                     const rubric = asgn.rubric || {};
                     const problemType = rubric.problem_type || 'Classification';
@@ -2894,7 +2966,11 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
                               <input
                                 type={schemaType === 'numeric' ? 'number' : 'text'}
                                 step="any"
-                                value={testInputs[key] ?? ''}
+                                value={
+                                  typeof testInputs[key] === 'boolean'
+                                    ? String(testInputs[key])
+                                    : (testInputs[key] ?? '')
+                                }
                                 placeholder={schemaType === 'numeric' ? 'e.g. 0.0' : 'text...'}
                                 onChange={(e) =>
                                   setTestInputs((prev) => ({
@@ -2955,7 +3031,7 @@ export const ClassroomHub: React.FC<ClassroomHubProps> = ({ onShowToast, initial
                               <span>Probabilities:</span>
                               <span>
                                 {Object.entries(predictionResult.probabilities)
-                                  .map(([k, v]: [string, any]) => `${k}: ${(v * 100).toFixed(1)}%`)
+                                  .map(([k, v]: [string, number]) => `${k}: ${(v * 100).toFixed(1)}%`)
                                   .join(' | ')}
                               </span>
                             </div>

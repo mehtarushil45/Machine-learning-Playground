@@ -11,31 +11,27 @@ Provides REST endpoints for:
 
 from __future__ import annotations
 
-import io
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import ValidationError
 
 from app.ml.inference_engine import (
     InferenceValidationError,
     ModelNotFoundError,
     get_cached_models,
-    load_model,
     predict,
     predict_batch,
     _PREDICTIONS_OUTPUT_DIR,
 )
 from app.ml.inference_metrics import get_metrics_summary
-from app.ml.model_registry import get_active_model, get_model_by_id, list_models
+from app.ml.model_registry import get_model_by_id, list_models
 from app.ml.prediction_logger import get_recent_logs
 from app.schemas.prediction import (
     BatchPredictionRequest,
-    BatchPredictionResponse,
     PredictionRequest,
-    PredictionResponse,
-    ValidationErrorResponse,
 )
 
 from app.dependencies import get_current_user
@@ -98,54 +94,83 @@ async def predict_endpoint(request: PredictionRequest) -> Any:
     summary="Execute batch inference (JSON array or CSV file upload)",
     response_model=None,
 )
-async def predict_batch_endpoint(
-    request: Optional[BatchPredictionRequest] = None,
-    file: Optional[UploadFile] = File(None),
-    model_id: Optional[str] = Form(None),
-    algorithm: Optional[str] = Form(None),
-    dataset_id: Optional[str] = Form(None),
-    batch_size: int = Form(1000),
-    return_probabilities: bool = Form(True),
-) -> Any:
+async def predict_batch_endpoint(raw_request: Request) -> Any:
     """Execute high-throughput batch predictions via JSON payload or uploaded CSV file."""
     try:
-        # Case A: CSV File Upload
-        if file is not None:
-            if not file.filename or not file.filename.endswith(".csv"):
+        content_type = (raw_request.headers.get("content-type") or "").lower()
+
+        # Case A: JSON Request Payload
+        if "application/json" in content_type or not content_type:
+            try:
+                payload_raw = await raw_request.json()
+            except Exception as exc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Batch upload must be a valid .csv file.",
-                )
-            content = await file.read()
-            res = predict_batch(
-                data=content,
-                model_id=model_id,
-                algorithm=algorithm,
-                dataset_id=dataset_id,
-                return_probabilities=return_probabilities,
-                batch_size=batch_size,
-                save_csv=True,
-            )
-            return res
-
-        # Case B: JSON Request Payload
-        if request is not None:
-            res = predict_batch(
-                data=request.data,
-                model_id=request.model_id or model_id,
-                algorithm=request.algorithm or algorithm,
-                dataset_id=request.dataset_id or dataset_id,
-                return_probabilities=request.return_probabilities,
-                batch_size=request.batch_size or batch_size,
+                    detail=f"Invalid JSON request body: {exc}",
+                ) from exc
+            try:
+                req_obj = BatchPredictionRequest.model_validate(payload_raw)
+            except ValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=exc.errors(),
+                ) from exc
+            return predict_batch(
+                data=req_obj.data,
+                model_id=req_obj.model_id,
+                algorithm=req_obj.algorithm,
+                dataset_id=req_obj.dataset_id,
+                return_probabilities=req_obj.return_probabilities,
+                batch_size=req_obj.batch_size or 1000,
                 save_csv=False,
             )
-            return res
+
+        # Case B: Multipart CSV File Upload
+        if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+            form = await raw_request.form()
+            uploaded = form.get("file")
+            model_id = str(form["model_id"]) if form.get("model_id") is not None else None
+            algorithm = str(form["algorithm"]) if form.get("algorithm") is not None else None
+            dataset_id = str(form["dataset_id"]) if form.get("dataset_id") is not None else None
+            raw_bs = form.get("batch_size")
+            try:
+                batch_size = int(str(raw_bs)) if raw_bs is not None else 1000
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="batch_size must be an integer.",
+                ) from exc
+            raw_rp = form.get("return_probabilities")
+            return_probabilities = (
+                True
+                if raw_rp is None
+                else str(raw_rp).strip().lower() not in {"false", "0", "no"}
+            )
+            if uploaded is not None and not isinstance(uploaded, str) and hasattr(uploaded, "read"):
+                filename = getattr(uploaded, "filename", None) or ""
+                if not filename.lower().endswith(".csv"):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Batch upload must be a valid .csv file.",
+                    )
+                content = await uploaded.read()
+                return predict_batch(
+                    data=content,
+                    model_id=model_id,
+                    algorithm=algorithm,
+                    dataset_id=dataset_id,
+                    return_probabilities=return_probabilities,
+                    batch_size=batch_size,
+                    save_csv=True,
+                )
 
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Provide either a JSON body or multipart CSV file.",
         )
 
+    except HTTPException:
+        raise
     except ModelNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

@@ -20,24 +20,17 @@ Validates the full enterprise statistical drift guardrails:
    - 10 deciles and EPSILON = 0.0001 (1e-4) applied properly.
 """
 
-import math
 import numpy as np
-import pytest
 
 from app.services.drift_monitoring_service import (
-    calculate_numeric_psi,
-    calculate_categorical_psi,
     calculate_ks_test,
     calculate_wasserstein_distance,
     calculate_chi_squared_test,
     calculate_jensen_shannon_divergence,
     calculate_two_proportion_z_test,
-    compute_telemetry_metrics,
     generate_drift_report,
     is_identifier_column,
     is_temporal_column,
-    PSI_STABLE_THRESHOLD,
-    PSI_CRITICAL_THRESHOLD,
     SMOOTHING_CONSTANT,
 )
 

@@ -13,6 +13,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { CodeExecutionService, type RuntimeInfoResponse } from '../../services/api';
 import { fastCheckPythonCode } from '../../utils/clientPythonLinter';
+import { isTestEnvironment } from '../../utils/envUtils';
 
 export interface CodeDiagnostic {
   line: number;
@@ -51,11 +52,7 @@ const DEFAULT_RUNTIME = {
   sklearn: '1.9',
 };
 
-const isTestEnv =
-  typeof window !== 'undefined' &&
-  (Boolean((window as any).VITEST) ||
-    Boolean((window as any).__vitest_worker__) ||
-    process.env.NODE_ENV === 'test');
+const isTestEnv = isTestEnvironment();
 
 const DEBOUNCE_DELAY_MS = 500;
 
@@ -65,7 +62,7 @@ export function usePythonLanguageClient({
   enabled = true,
 }: UsePythonLanguageClientProps): UsePythonLanguageClientResult {
   const [diagnostics, setDiagnostics] = useState<CodeDiagnostic[]>([]);
-  const [status, setStatus] = useState<LinterServiceStatus>('connecting');
+  const [status, setStatus] = useState<LinterServiceStatus>(() => (isTestEnv ? 'connected' : 'connecting'));
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [runtimeInfo, setRuntimeInfo] = useState<{
     python: string;
@@ -105,7 +102,7 @@ export function usePythonLanguageClient({
           end_col: d.end_col,
           severity: d.severity as 'error' | 'warning' | 'info',
           message: d.message,
-          source: (d.source as any) || 'syntax',
+          source: (d.source as CodeDiagnostic['source']) || 'syntax',
           code: d.code,
         }));
       }
@@ -133,9 +130,9 @@ export function usePythonLanguageClient({
       }
     } catch {
       if (isMountedRef.current) {
-        // If HTTP failed, at least keep fast client diagnostics
+        // Keep client diagnostics when backend HTTP lint is unreachable, without reporting connected
         setDiagnostics(clientDiags);
-        setStatus('connected');
+        setStatus('unavailable');
       }
     } finally {
       if (isMountedRef.current) {
@@ -144,7 +141,15 @@ export function usePythonLanguageClient({
     }
   }, []);
 
-  // Connect WebSocket
+  const codeRef = useRef(code);
+  const filenameRef = useRef(filename);
+  const connectWebSocketRef = useRef<() => void>(() => {});
+  useEffect(() => {
+    codeRef.current = code;
+    filenameRef.current = filename;
+  }, [code, filename]);
+
+  // Connect WebSocket once per session/file enablement — buffer edits go over the open socket
   const connectWebSocket = useCallback(() => {
     if (!enabled) return;
     if (typeof window === 'undefined' || isTestEnv) {
@@ -175,13 +180,15 @@ export function usePythonLanguageClient({
         setStatus('connected');
         backoffDelayRef.current = 1000; // Reset backoff on success
 
-        // Immediately lint current code buffer
-        if (!code || !code.trim()) {
+        // Immediately lint latest code buffer
+        const latestCode = codeRef.current;
+        const latestFile = filenameRef.current;
+        if (!latestCode || !latestCode.trim()) {
           setDiagnostics([]);
         } else {
           setIsAnalyzing(true);
           const id = `req-${++reqIdCounterRef.current}`;
-          ws.send(JSON.stringify({ type: 'lint', code, filename, id }));
+          ws.send(JSON.stringify({ type: 'lint', code: latestCode, filename: latestFile, id }));
         }
       };
 
@@ -198,7 +205,7 @@ export function usePythonLanguageClient({
             });
           } else if (data.type === 'diagnostics') {
             setIsAnalyzing(false);
-            const rawDiags: any[] = data.diagnostics || [];
+            const rawDiags: CodeDiagnostic[] = Array.isArray(data.diagnostics) ? (data.diagnostics as CodeDiagnostic[]) : [];
             const mapped: CodeDiagnostic[] = rawDiags.map((d) => ({
               line: d.line,
               col: d.col,
@@ -211,7 +218,7 @@ export function usePythonLanguageClient({
             }));
 
             // Merge with client syntax checks (authoritative server syntax takes precedence)
-            const clientDiags = fastCheckPythonCode(code);
+            const clientDiags = fastCheckPythonCode(codeRef.current);
             const serverHasSyntaxError = mapped.some((d) => d.source === 'syntax');
             const effectiveClientDiags = serverHasSyntaxError
               ? clientDiags
@@ -236,7 +243,7 @@ export function usePythonLanguageClient({
 
       ws.onerror = () => {
         // Fall back to HTTP while WebSocket is troubled
-        runHttpFallbackLint(code, filename);
+        runHttpFallbackLint(codeRef.current, filenameRef.current);
       };
 
       ws.onclose = () => {
@@ -244,7 +251,7 @@ export function usePythonLanguageClient({
         wsRef.current = null;
 
         // Try HTTP fallback immediately so user isn't left without diagnostics
-        runHttpFallbackLint(code, filename);
+        runHttpFallbackLint(codeRef.current, filenameRef.current);
 
         // Schedule reconnection with exponential backoff
         if (reconnectTimeoutRef.current) {
@@ -254,23 +261,28 @@ export function usePythonLanguageClient({
         backoffDelayRef.current = Math.min(10000, delay * 1.5);
         reconnectTimeoutRef.current = setTimeout(() => {
           if (isMountedRef.current) {
-            connectWebSocket();
+            connectWebSocketRef.current();
           }
         }, delay);
       };
     } catch {
-      runHttpFallbackLint(code, filename);
+      runHttpFallbackLint(codeRef.current, filenameRef.current);
     }
-  }, [enabled, code, filename, runHttpFallbackLint]);
+  }, [enabled, runHttpFallbackLint]);
+
+  useEffect(() => {
+    connectWebSocketRef.current = connectWebSocket;
+  }, [connectWebSocket]);
 
   // Initial connect & mount lifecycle
   useEffect(() => {
     isMountedRef.current = true;
     if (isTestEnv) {
-      setStatus('connected');
       return;
     }
-    connectWebSocket();
+    Promise.resolve().then(() => {
+      if (isMountedRef.current) connectWebSocket();
+    });
 
     // Fetch initial runtime info via HTTP endpoint as safeguard
     if (typeof CodeExecutionService?.getRuntimeInfo === 'function') {
@@ -309,18 +321,23 @@ export function usePythonLanguageClient({
 
     // Empty or blank buffer handling: clear immediately
     if (!code || !code.trim()) {
-      setDiagnostics([]);
-      setIsAnalyzing(false);
-      return;
+      const micro = Promise.resolve().then(() => {
+        setDiagnostics([]);
+        setIsAnalyzing(false);
+      });
+      return () => {
+        void micro;
+      };
     }
 
     // Immediately evaluate fast client-side AST and syntax checks
     const immediateDiags = fastCheckPythonCode(code);
-    if (immediateDiags.length > 0) {
-      setDiagnostics(immediateDiags);
-    }
-
-    setIsAnalyzing(true);
+    Promise.resolve().then(() => {
+      if (immediateDiags.length > 0) {
+        setDiagnostics(immediateDiags);
+      }
+      setIsAnalyzing(true);
+    });
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
     }

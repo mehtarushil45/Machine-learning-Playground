@@ -140,7 +140,7 @@ def _get_transformed_feature_names(
 
     # Fallback: use original column names if the count matches
     try:
-        n_out = preprocessor.transform(
+        preprocessor.transform(
             preprocessor.feature_names_in_[:1] if hasattr(preprocessor, "feature_names_in_") else None
         )
     except Exception:

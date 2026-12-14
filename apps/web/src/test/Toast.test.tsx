@@ -7,7 +7,8 @@
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi } from 'vitest'
-import { Toast, TOAST_VARIANT_CONFIGS } from '../components/ui/Toast'
+import { Toast } from '../components/ui/Toast'
+import { TOAST_VARIANT_CONFIGS } from '../components/ui/toastConfig'
 
 describe('Toast component — variant rendering', () => {
   it('renders a success toast with the correct title and green icon class', () => {

@@ -130,7 +130,7 @@ async def ensure_default_workspace(
 
     Called after organisation creation. Idempotent.
     """
-    from app.models.workspace import Workspace, WorkspaceStatus
+    from app.models.workspace import Workspace
 
     result = await db.execute(
         select(Workspace).where(

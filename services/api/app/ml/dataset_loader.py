@@ -17,19 +17,21 @@ from __future__ import annotations
 import logging
 import os
 import sys
-from dataclasses import dataclass, field
-from typing import List
+from dataclasses import dataclass
+from typing import List, Optional, cast
 
 import pandas as pd
 
+from app.core.column_utils import is_identifier_column_name
+
 # Reuse the existing file-system helper — single source of truth.
 try:
-    from services.worker.core.dataset_loader import find_dataset_path  # noqa: E402
+    from services.worker.core.dataset_loader import find_dataset_path
 except ModuleNotFoundError:
     _repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
-    from services.worker.core.dataset_loader import find_dataset_path  # noqa: E402
+    from services.worker.core.dataset_loader import find_dataset_path
 
 # Reuse the profiler's column-type inference — no duplicate logic.
 
@@ -151,7 +153,7 @@ def load_dataset_context(
 
     # ── 1. Resolve file and Parse CSV ────────────────────────────────────────
     file_path = ""
-    df = None
+    df: Optional[pd.DataFrame] = None
     try:
         file_path = find_dataset_path(dataset_id)
         try:
@@ -172,6 +174,11 @@ def load_dataset_context(
             raise DatasetValidationError(
                 f"Failed to parse CSV for dataset '{dataset_id}': {exc}"
             ) from exc
+
+    if df is None:
+        raise DatasetValidationError(
+            f"Failed to parse CSV for dataset '{dataset_id}': empty reader result."
+        )
 
     logger.info(
         "Loaded CSV '%s' — %d rows × %d columns",
@@ -228,17 +235,15 @@ def load_dataset_context(
     datetime_cols: List[str] = []
 
     for col_name in available:
-        series = feature_df[col_name]
+        series = cast(pd.Series, feature_df[col_name])
 
         # 1. Fast path for native pandas dtypes
         if pd.api.types.is_bool_dtype(series):
             boolean_cols.append(col_name)
             continue
         if pd.api.types.is_numeric_dtype(series):
-            col_name_lower = col_name.lower()
-            is_id_name = any(k in col_name_lower for k in ("id", "_id", "uuid", "key", "pk", "code"))
             # If identifier column, treat as categorical
-            if is_id_name and series.nunique() == len(series) and len(series) > 1:
+            if is_identifier_column_name(col_name) and series.nunique() == len(series) and len(series) > 1:
                 categorical_cols.append(col_name)
             else:
                 numeric_cols.append(col_name)
@@ -276,19 +281,19 @@ def load_dataset_context(
         len(datetime_cols),
     )
 
-    # Coerce numeric columns so string representations of numbers/NaNs don't cause dtype mismatch
+    # Coerce numeric columns BEFORE missing count so unparseable strings become NaN
     for c in numeric_cols:
         if not pd.api.types.is_numeric_dtype(df[c]):
             df[c] = pd.to_numeric(df[c], errors="coerce")
 
+    # ── 7. Missing value counts BEFORE categorical fillna("missing") ───────
+    missing_per_column: dict = {
+        col: int(pd.Series(df[col]).isna().to_numpy().sum())
+        for col in [*available, target_column]
+    }
+
     for c in categorical_cols:
         df[c] = df[c].fillna("missing").astype(str)
-
-    # ── 7. Missing value counts (Vectorized pandas isna sum) ───────────────────
-    missing_per_column: dict = {
-        col: int(df[col].isna().sum())
-        for col in available + [target_column]
-    }
 
     return DatasetContext(
         dataset_id=dataset_id,

@@ -119,7 +119,7 @@ def test_regression_pipeline_end_to_end_random_forest():
     pipeline.fit(X_train, y_train)
     y_pred = pipeline.predict(X_test)
 
-    metrics = compute_metrics(is_classification=False, y_true=y_test.values, y_pred=y_pred)
+    metrics = compute_metrics(is_classification=False, y_true=np.asarray(y_test), y_pred=y_pred)
 
     assert metrics["r2_score"] > 0.0
     assert 0 <= metrics["mae"] <= y.max() - y.min()

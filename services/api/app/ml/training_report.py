@@ -44,7 +44,6 @@ import logging
 import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, cast
-import uuid
 
 import numpy as np
 

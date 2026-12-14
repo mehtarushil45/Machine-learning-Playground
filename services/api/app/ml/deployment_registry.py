@@ -45,8 +45,11 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
-from threading import Lock
+from threading import RLock
 from typing import Any, Dict, List, Optional
+
+from app.core.atomic_io import atomic_write_json
+from app.core.security import resolve_safe_path, validate_safe_id
 
 logger = logging.getLogger("apex_ml.deployment_registry")
 
@@ -61,9 +64,7 @@ _INDEX_PATH    = os.path.join(_V6A_ROOT, "index.json")
 _ACTIVE_PATH   = os.path.join(_V6A_ROOT, "active.json")
 _ENDPOINTS_DIR = os.path.join(_V6A_ROOT, "endpoints")
 
-_REGISTRY_LOCK = Lock()
-
-from app.core.security import resolve_safe_path, validate_safe_id
+_REGISTRY_LOCK = RLock()
 
 
 # ---------------------------------------------------------------------------
@@ -77,12 +78,8 @@ def _ensure_roots() -> None:
 
 def _atomic_write(path: str, data: Any) -> None:
     """Write *data* as JSON to *path* atomically (tmp → replace)."""
-    tmp = path + ".tmp"
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, default=str)
-        os.replace(tmp, path)
+        atomic_write_json(path, data, lock=_REGISTRY_LOCK)
     except Exception as exc:
         logger.error("Atomic write failed for %s: %s", path, exc)
         raise
@@ -90,14 +87,15 @@ def _atomic_write(path: str, data: Any) -> None:
 
 def _read_json(path: str, default: Any = None) -> Any:
     """Read JSON from *path*, returning *default* if the file is absent."""
-    if not os.path.exists(path):
-        return default
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception as exc:
-        logger.error("JSON read failed for %s: %s", path, exc)
-        return default
+    with _REGISTRY_LOCK:
+        if not os.path.exists(path):
+            return default
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception as exc:
+            logger.error("JSON read failed for %s: %s", path, exc)
+            return default
 
 
 def _deployment_dir(deployment_id: str) -> str:
@@ -227,10 +225,11 @@ def get_v6a_deployment(deployment_id: str) -> Optional[Dict[str, Any]]:
         Full metadata dict, or None.
     """
     _ensure_roots()
-    meta_path = _metadata_path(deployment_id)
-    if not os.path.exists(meta_path):
-        return None
-    return _read_json(meta_path)
+    with _REGISTRY_LOCK:
+        meta_path = _metadata_path(deployment_id)
+        if not os.path.exists(meta_path):
+            return None
+        return _read_json(meta_path)
 
 
 def list_v6a_deployments(
@@ -293,13 +292,14 @@ def get_state_history(deployment_id: str) -> List[Dict[str, Any]]:
     """
     _ensure_roots()
     hist_path = _history_path(deployment_id)
-    if not os.path.exists(hist_path):
-        if not os.path.exists(_metadata_path(deployment_id)):
-            raise KeyError(
-                f"V6A deployment '{deployment_id}' not found."
-            )
-        return []
-    return _read_json(hist_path, default=[])
+    with _REGISTRY_LOCK:
+        if not os.path.exists(hist_path):
+            if not os.path.exists(_metadata_path(deployment_id)):
+                raise KeyError(
+                    f"V6A deployment '{deployment_id}' not found."
+                )
+            return []
+        return _read_json(hist_path, default=[])
 
 
 # ---------------------------------------------------------------------------

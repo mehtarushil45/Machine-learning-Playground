@@ -21,6 +21,7 @@ import {
   ML_SNIPPETS,
 } from '../features/pipelines/mlCodeIntelligence';
 import { LearningService, CopilotApiService } from '../services/api';
+import type { Dataset } from '../types/dataset';
 
 vi.mock('../services/api', () => ({
   PipelineService: {
@@ -129,7 +130,7 @@ vi.mock('../services/api', () => ({
 }));
 
 vi.mock('../features/pipelines/MonacoCodeStudioEditor', () => ({
-  MonacoCodeStudioEditor: ({ code, onChange }: any) => (
+  MonacoCodeStudioEditor: ({ code, onChange }: { code: string; onChange: (value: string) => void }) => (
     <div data-testid="monaco-mock-editor">
       <textarea
         data-testid="monaco-textarea"
@@ -170,7 +171,7 @@ const ContextInitializer: React.FC<{ children: React.ReactNode }> = ({ children 
       numericColumns: ['age', 'income', 'churn'],
       categoricalColumns: ['customer_id'],
       missingValues: {},
-    } as any);
+    } as unknown as Dataset);
 
     setSelectedTarget('churn');
     setTrainingConfig({

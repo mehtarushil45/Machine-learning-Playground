@@ -2,10 +2,16 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { CreateClassroomModal } from '../features/classrooms/CreateClassroomModal';
 import { ClassroomHub } from '../features/classrooms/ClassroomHub';
-import { ClassroomService } from '../services/api';
+import {
+  ClassroomService,
+  type ClassroomSummary,
+  type ClassroomAssignmentItem,
+  type ExamLobbyResponse,
+  type SubmissionDashboardItem,
+} from '../services/api';
 
 vi.mock('../services/api', async () => {
-  const actual = await vi.importActual<any>('../services/api');
+  const actual = await vi.importActual<typeof import('../services/api')>('../services/api');
   return {
     ...actual,
     ClassroomService: {
@@ -87,12 +93,16 @@ describe('Simplified Classroom & Assignment Flow', () => {
     });
 
     it('submits clean classroom payload and displays 6-char join code', async () => {
-      (ClassroomService.createClassroomEnhanced as any).mockResolvedValue({
+      vi.mocked(ClassroomService.createClassroomEnhanced).mockResolvedValue({
         id: 'cls-new-123',
         name: 'CS401 Lab Div A',
         course_id: 'CS401',
+        role: 'owner',
+        status: 'active',
+        member_count: 1,
+        created_at: new Date().toISOString(),
         join_code: 'ABC890',
-      });
+      } satisfies ClassroomSummary);
 
       const onCreated = vi.fn();
       render(
@@ -121,7 +131,7 @@ describe('Simplified Classroom & Assignment Flow', () => {
       });
 
       // Verify that exam fields were NOT in the payload
-      const calledPayload = (ClassroomService.createClassroomEnhanced as any).mock.calls[0][0];
+      const calledPayload = vi.mocked(ClassroomService.createClassroomEnhanced).mock.calls[0][0];
       expect(calledPayload.exam_start_time).toBeUndefined();
       expect(calledPayload.exam_end_time).toBeUndefined();
       expect(calledPayload.rubric_json).toBeUndefined();
@@ -133,10 +143,11 @@ describe('Simplified Classroom & Assignment Flow', () => {
 
   describe('Part 2: Student Assignment Details and Start Flow', () => {
     it('displays assignment card in classroom view, shows details on click, and launches workspace via Start Exam', async () => {
-      (ClassroomService.listExams as any).mockResolvedValue(mockExamList);
-      (ClassroomService.listAssignments as any).mockResolvedValue([
+      vi.mocked(ClassroomService.listExams).mockResolvedValue(mockExamList);
+      vi.mocked(ClassroomService.listAssignments).mockResolvedValue([
         {
           id: 'asgn-1',
+          classroom_id: 'cls-1',
           title: 'Customer Churn Classification Lab Exam',
           description: 'Build an end-to-end churn model and deploy it to meet minimum 80% accuracy.',
           dataset_id: 'telecom_churn.csv',
@@ -150,12 +161,18 @@ describe('Simplified Classroom & Assignment Flow', () => {
             passing_score_percentage: 70,
           },
           max_score: 100,
-        },
+        } satisfies ClassroomAssignmentItem,
       ]);
-      (ClassroomService.getExamLobby as any).mockResolvedValue({
+      vi.mocked(ClassroomService.getExamLobby).mockResolvedValue({
         classroom_id: 'cls-1',
+        classroom_name: 'CS401',
+        status: 'open',
+        is_exam_started: true,
+        server_time: new Date().toISOString(),
+        countdown_seconds: 0,
+        message: 'Exam is open',
         can_enter_workspace: true,
-      });
+      } satisfies ExamLobbyResponse);
 
       render(<ClassroomHub initialView="classroom" />);
 
@@ -200,11 +217,12 @@ describe('Simplified Classroom & Assignment Flow', () => {
 
   describe('Part 3: Instructor Assignment Creation Form', () => {
     it('includes start_date, end_date, and all rubric options', async () => {
-      (ClassroomService.listExams as any).mockResolvedValue(mockExamList);
-      (ClassroomService.createAssignment as any).mockResolvedValue({
+      vi.mocked(ClassroomService.listExams).mockResolvedValue(mockExamList);
+      vi.mocked(ClassroomService.createAssignment).mockResolvedValue({
         id: 'new-asgn-1',
+        classroom_id: 'cls-1',
         title: 'New NLP Sentiment Assignment',
-      });
+      } satisfies ClassroomAssignmentItem);
 
       render(<ClassroomHub initialView="instructor" />);
 
@@ -232,11 +250,19 @@ describe('Simplified Classroom & Assignment Flow', () => {
 
   describe('Part 4: Curriculum Progress Tab Displays Created Assignments', () => {
     it('shows created assignments and omits old generic lessons in Curriculum Progress', async () => {
-      (ClassroomService.listExams as any).mockResolvedValue(mockExamList);
-      (ClassroomService.listClassrooms as any).mockResolvedValue([
-        { id: 'c-100', name: 'Intro to ML Cohort A', course_id: 'CS401' },
+      vi.mocked(ClassroomService.listExams).mockResolvedValue(mockExamList);
+      vi.mocked(ClassroomService.listClassrooms).mockResolvedValue([
+        {
+          id: 'c-100',
+          name: 'Intro to ML Cohort A',
+          course_id: 'CS401',
+          role: 'owner',
+          status: 'active',
+          member_count: 1,
+          created_at: new Date().toISOString(),
+        } satisfies ClassroomSummary,
       ]);
-      (ClassroomService.listAssignments as any).mockResolvedValue([
+      vi.mocked(ClassroomService.listAssignments).mockResolvedValue([
         {
           id: 'asgn-curr-1',
           classroom_id: 'c-100',
@@ -250,10 +276,19 @@ describe('Simplified Classroom & Assignment Flow', () => {
             passing_score_percentage: 70,
             duration_minutes: 60,
           },
-        },
+        } satisfies ClassroomAssignmentItem,
       ]);
-      (ClassroomService.getSubmissions as any).mockResolvedValue([
-        { submission_id: 'sub-1', grade_score: 90, status: 'SUBMITTED' },
+      vi.mocked(ClassroomService.getSubmissions).mockResolvedValue([
+        {
+          submission_id: 'sub-1',
+          learner_id: 'u-1',
+          learner_name: 'Student One',
+          learner_email: 'student1@example.com',
+          reproducibility_verified: true,
+          guardrail_flags: [],
+          grade_score: 90,
+          status: 'SUBMITTED',
+        } satisfies SubmissionDashboardItem,
       ]);
 
       render(<ClassroomHub initialView="instructor" />);

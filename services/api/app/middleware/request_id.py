@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, Optional, cast
 
 import structlog
 from fastapi import FastAPI, Request, Response, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -105,9 +106,6 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException) 
         response.headers["X-Request-ID"] = req_id
     return response
 
-
-
-from fastapi.encoders import jsonable_encoder
 
 
 async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:

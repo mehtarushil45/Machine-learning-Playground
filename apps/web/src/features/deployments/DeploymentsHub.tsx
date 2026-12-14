@@ -10,6 +10,7 @@
 
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { extractErrorMessage } from '../../utils/errorUtils';
 import {
   Rocket,
   Play,
@@ -117,6 +118,7 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
   const [availableVersions, setAvailableVersions] = useState<ModelVersionOption[]>([]);
   const [selectedVersionId, setSelectedVersionId] = useState<string>('');
   const [redeployLoading, setRedeployLoading] = useState(false);
+  const userExitedStudioRef = useRef(false);
 
   // Load all deployments
   const fetchDeployments = useCallback(async () => {
@@ -124,14 +126,14 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
       const data = await LocalDeploymentService.list();
       const filtered = (data || []).filter(
         (d) =>
+          !d.is_classroom_slot &&
           !d.name.toLowerCase().startsWith('lab slot') &&
-          !d.name.toLowerCase().startsWith('student lab') &&
-          !d.name.toLowerCase().includes('exam')
+          !d.name.toLowerCase().startsWith('student lab')
       );
       setDeployments(filtered);
-    } catch (err: any) {
+    } catch (err: unknown) {
       if (isActive) {
-        onShowToastRef.current?.('Failed to Load Deployments', err?.detail || err?.message, 'error');
+        onShowToastRef.current?.('Failed to Load Deployments', extractErrorMessage(err), 'error');
       }
     } finally {
       setLoading(false);
@@ -156,18 +158,18 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
   }, []);
 
   useEffect(() => {
-    if (isActive) {
-      fetchDeployments();
-      fetchRegistry();
-    }
+    if (!isActive) return;
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) {
+        void fetchDeployments();
+        void fetchRegistry();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [isActive, fetchDeployments, fetchRegistry]);
-
-  useEffect(() => {
-    if (initialDeploymentId) {
-      setActiveDeploymentId(initialDeploymentId);
-      setHubTab('endpoints');
-    }
-  }, [initialDeploymentId]);
 
   // Model Registry Actions
   const handlePromote = async (modelId: string) => {
@@ -176,8 +178,8 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
       await ModelRegistryService.promoteModel(modelId);
       onShowToast?.('Model Promoted to Champion!', 'Set as canonical production version.', 'success');
       await Promise.all([fetchRegistry(), fetchDeployments()]);
-    } catch (err: any) {
-      onShowToast?.('Promotion Failed', err?.detail || err?.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Promotion Failed', extractErrorMessage(err), 'error');
     } finally {
       setRegistryActionLoading((prev) => ({ ...prev, [modelId]: false }));
     }
@@ -189,8 +191,8 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
       await ModelRegistryService.archiveModel(modelId, 'Archived via governance console');
       onShowToast?.('Model Archived', 'Model version archived.', 'info');
       await fetchRegistry();
-    } catch (err: any) {
-      onShowToast?.('Archive Failed', err?.detail || err?.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Archive Failed', extractErrorMessage(err), 'error');
     } finally {
       setRegistryActionLoading((prev) => ({ ...prev, [modelId]: false }));
     }
@@ -202,8 +204,8 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
       await ModelRegistryService.restoreModel(modelId);
       onShowToast?.('Model Restored', 'Model restored to active status.', 'success');
       await fetchRegistry();
-    } catch (err: any) {
-      onShowToast?.('Restore Failed', err?.detail || err?.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Restore Failed', extractErrorMessage(err), 'error');
     } finally {
       setRegistryActionLoading((prev) => ({ ...prev, [modelId]: false }));
     }
@@ -238,18 +240,31 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
     }
   };
 
-  // Synchronize initialDeploymentId prop & activeJob
+  // Synchronize initialDeploymentId prop & activeJob without hijacking manual studio exit
   useEffect(() => {
-    if (initialDeploymentId) {
-      setActiveDeploymentId(initialDeploymentId);
-      setHubTab('endpoints');
-    } else if (activeJob?.job_id && deployments.length > 0) {
-      const match = deployments.find((d) => d.job_id === activeJob.job_id);
-      if (match) {
-        setActiveDeploymentId(match.deployment_id);
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (cancelled) return;
+      if (initialDeploymentId) {
+        userExitedStudioRef.current = false;
+        setActiveDeploymentId(initialDeploymentId);
+        setHubTab('endpoints');
+      } else if (
+        activeJob?.job_id &&
+        deployments.length > 0 &&
+        !activeDeploymentId &&
+        !userExitedStudioRef.current
+      ) {
+        const match = deployments.find((d) => d.job_id === activeJob.job_id);
+        if (match) {
+          setActiveDeploymentId(match.deployment_id);
+        }
       }
-    }
-  }, [initialDeploymentId, activeJob?.job_id, deployments]);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialDeploymentId, activeJob?.job_id, deployments, activeDeploymentId]);
 
 
   /* ── Filtered Deployments ── */
@@ -331,8 +346,8 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
       const updated = await LocalDeploymentService.start(depId);
       setDeployments((prev) => prev.map((d) => (d.deployment_id === depId ? updated : d)));
       onShowToast?.('Endpoint Started', 'Serving traffic on port 8000.', 'success');
-    } catch (err: any) {
-      onShowToast?.('Start Failed', err?.detail || err?.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Start Failed', extractErrorMessage(err), 'error');
     } finally {
       setActionLoading((prev) => ({ ...prev, [depId]: false }));
     }
@@ -344,8 +359,8 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
       const updated = await LocalDeploymentService.stop(depId);
       setDeployments((prev) => prev.map((d) => (d.deployment_id === depId ? updated : d)));
       onShowToast?.('Endpoint Stopped', 'Artifact preserved in registry.', 'info');
-    } catch (err: any) {
-      onShowToast?.('Stop Failed', err?.detail || err?.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Stop Failed', extractErrorMessage(err), 'error');
     } finally {
       setActionLoading((prev) => ({ ...prev, [depId]: false }));
     }
@@ -357,8 +372,8 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
       const updated = await LocalDeploymentService.restart(depId);
       setDeployments((prev) => prev.map((d) => (d.deployment_id === depId ? updated : d)));
       onShowToast?.('Endpoint Restarted', 'Model reloaded into cache.', 'success');
-    } catch (err: any) {
-      onShowToast?.('Restart Failed', err?.detail || err?.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Restart Failed', extractErrorMessage(err), 'error');
     } finally {
       setActionLoading((prev) => ({ ...prev, [depId]: false }));
     }
@@ -374,8 +389,8 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
       setDeployments((prev) => prev.filter((d) => d.deployment_id !== depId));
       if (activeDeploymentId === depId) setActiveDeploymentId(null);
       onShowToast?.('Deployment Deleted', `Deleted "${name}".`, 'info');
-    } catch (err: any) {
-      onShowToast?.('Delete Failed', err?.detail || err?.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Delete Failed', extractErrorMessage(err), 'error');
     } finally {
       setActionLoading((prev) => ({ ...prev, [depId]: false }));
     }
@@ -403,8 +418,8 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
       );
       setRedeployModalDep(null);
       onShowToast?.('Redeployment Complete', `Serving version ${updated.model_version}`, 'success');
-    } catch (err: any) {
-      onShowToast?.('Redeploy Failed', err?.detail || err?.message, 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Redeploy Failed', extractErrorMessage(err), 'error');
     } finally {
       setRedeployLoading(false);
     }
@@ -430,7 +445,10 @@ export const DeploymentsHub: React.FC<DeploymentsHubProps> = ({
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
             <button
-              onClick={() => setActiveDeploymentId(null)}
+              onClick={() => {
+                userExitedStudioRef.current = true;
+                setActiveDeploymentId(null);
+              }}
               style={{
                 background: 'rgba(255,255,255,0.06)',
                 border: '1px solid #1A2C46',

@@ -108,15 +108,17 @@ export function AlgorithmRecommendationPanel({
   }, [effectiveDatasetId, selectedTarget, selectedFeatures, cvFolds, trainTestSplit]);
 
   /* ── Curate Top 3 Candidates for Executive Presentation ─────────── */
+  const rawTop3 = activeJob?.top_3_candidates;
+  const rawCandidates = activeJob?.candidates;
   const top3Candidates = useMemo(() => {
-    if (activeJob?.top_3_candidates && activeJob.top_3_candidates.length > 0) {
-      return activeJob.top_3_candidates.slice(0, 3);
+    if (rawTop3 && rawTop3.length > 0) {
+      return rawTop3.slice(0, 3);
     }
-    const completed = (activeJob?.candidates || [])
+    const completed = (rawCandidates || [])
       .filter((c) => c.status === 'completed' && c.score !== null && c.score !== undefined)
       .sort((a, b) => (a.rank || 999) - (b.rank || 999));
     return completed.slice(0, 3);
-  }, [activeJob?.top_3_candidates, activeJob?.candidates]);
+  }, [rawTop3, rawCandidates]);
 
   /* ── Derived Manual Override Flag ────────────────────────────────── */
   const isManualOverride = Boolean(

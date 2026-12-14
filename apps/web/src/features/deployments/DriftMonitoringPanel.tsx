@@ -24,6 +24,7 @@
 
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { motion } from 'framer-motion';
+import { extractErrorMessage } from '../../utils/errorUtils';
 import {
   ShieldCheck,
   AlertTriangle,
@@ -118,18 +119,25 @@ export const DriftMonitoringPanel: React.FC<DriftMonitoringPanelProps> = ({
     try {
       const data = await LocalDeploymentService.getDriftReport(deploymentId, 50);
       setRealReport(data);
-      if (!selectedFeature && data.features && Object.keys(data.features).length > 0) {
-        setSelectedFeature(Object.keys(data.features)[0]);
+      const featKeys = data.features ? Object.keys(data.features) : [];
+      if (featKeys.length > 0) {
+        setSelectedFeature((prev) => (prev && featKeys.includes(prev) ? prev : featKeys[0]));
       }
-    } catch (err: any) {
-      onShowToast?.('Monitoring Error', err?.message || 'Failed to fetch drift report', 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Monitoring Error', extractErrorMessage(err, 'Failed to fetch drift report'), 'error');
     } finally {
       setLoading(false);
     }
-  }, [deploymentId, selectedFeature, onShowToast]);
+  }, [deploymentId, onShowToast]);
 
   useEffect(() => {
-    fetchDrift();
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) void fetchDrift();
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [fetchDrift]);
 
   // ── D1: SIMULATION ISOLATION & ONE-CLICK CLEAR ───────────────────────────
@@ -143,8 +151,8 @@ export const DriftMonitoringPanel: React.FC<DriftMonitoringPanelProps> = ({
         setSelectedFeature(simData.drifted_features[0]);
       }
       onShowToast?.('Simulation Mode Active', 'Generated isolated synthetic preview. Real telemetry untouched.', 'info');
-    } catch (err: any) {
-      onShowToast?.('Simulation Failed', err?.message || 'Could not simulate drift', 'error');
+    } catch (err: unknown) {
+      onShowToast?.('Simulation Failed', extractErrorMessage(err, 'Could not simulate drift'), 'error');
     } finally {
       setSimulating(false);
     }
@@ -569,7 +577,7 @@ export const DriftMonitoringPanel: React.FC<DriftMonitoringPanelProps> = ({
             </div>
           </Tooltip>
           <div style={{ fontSize: 20, fontWeight: 800, color: '#F8FAFC', marginTop: 6 }}>
-            {report?.telemetry?.p50_ms ? `${report.telemetry.p50_ms} ms` : '—'}
+            {report?.telemetry?.p50_ms != null ? `${report.telemetry.p50_ms} ms` : '—'}
           </div>
           <div style={{ fontSize: 10, color: '#64748B', marginTop: 4 }}>Median response duration</div>
         </div>
@@ -590,7 +598,7 @@ export const DriftMonitoringPanel: React.FC<DriftMonitoringPanelProps> = ({
             </div>
           </Tooltip>
           <div style={{ fontSize: 20, fontWeight: 800, color: '#F8FAFC', marginTop: 6 }}>
-            {report?.telemetry?.p95_ms ? `${report.telemetry.p95_ms} ms` : '—'}
+            {report?.telemetry?.p95_ms != null ? `${report.telemetry.p95_ms} ms` : '—'}
           </div>
           <div style={{ fontSize: 10, color: '#64748B', marginTop: 4 }}>95th percentile threshold</div>
         </div>
@@ -611,7 +619,7 @@ export const DriftMonitoringPanel: React.FC<DriftMonitoringPanelProps> = ({
             </div>
           </Tooltip>
           <div style={{ fontSize: 20, fontWeight: 800, color: '#F8FAFC', marginTop: 6 }}>
-            {report?.telemetry?.p99_ms ? `${report.telemetry.p99_ms} ms` : '—'}
+            {report?.telemetry?.p99_ms != null ? `${report.telemetry.p99_ms} ms` : '—'}
           </div>
           <div style={{ fontSize: 10, color: '#64748B', marginTop: 4 }}>Tail latency worst-case</div>
         </div>
@@ -1019,21 +1027,27 @@ export const DriftMonitoringPanel: React.FC<DriftMonitoringPanelProps> = ({
                               Base: <strong>{item.baseline_pct}%</strong> | Prod: <strong>{item.current_pct}%</strong>
                             </span>
                           </div>
-                          <div style={{ display: 'flex', height: 8, gap: 2, background: 'rgba(255,255,255,0.04)', borderRadius: 2 }}>
-                            <div
-                              style={{
-                                width: `${Math.min(item.baseline_pct, 100)}%`,
-                                background: '#38BDF8',
-                                borderRadius: 2,
-                              }}
-                            />
-                            <div
-                              style={{
-                                width: `${Math.min(item.current_pct, 100)}%`,
-                                background: activeFeatureDetail.status === 'CRITICAL' ? '#EF4444' : '#F59E0B',
-                                borderRadius: 2,
-                              }}
-                            />
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                            <div style={{ height: 4, background: 'rgba(255,255,255,0.04)', borderRadius: 2, overflow: 'hidden' }}>
+                              <div
+                                style={{
+                                  width: `${Math.min(item.baseline_pct, 100)}%`,
+                                  height: '100%',
+                                  background: '#38BDF8',
+                                  borderRadius: 2,
+                                }}
+                              />
+                            </div>
+                            <div style={{ height: 4, background: 'rgba(255,255,255,0.04)', borderRadius: 2, overflow: 'hidden' }}>
+                              <div
+                                style={{
+                                  width: `${Math.min(item.current_pct, 100)}%`,
+                                  height: '100%',
+                                  background: activeFeatureDetail.status === 'CRITICAL' ? '#EF4444' : '#F59E0B',
+                                  borderRadius: 2,
+                                }}
+                              />
+                            </div>
                           </div>
                         </div>
                       ))}

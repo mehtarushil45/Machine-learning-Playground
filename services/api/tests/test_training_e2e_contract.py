@@ -4,16 +4,9 @@ import os
 import uuid
 import pytest
 import pandas as pd
-from fastapi.testclient import TestClient
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import AsyncSessionLocal
-from app.main import app
 from app.ml.dataset_loader import DatasetValidationError, load_dataset_context, read_dataset_header
-from app.models.dataset import Dataset, DatasetStatus
-from app.models.organisation import Organisation
 from app.models.recommendation import RecommendationJob, RecommendationJobStatus
-from app.models.user import User
 from app.schemas.job import TrainingRequest
 from app.services.job_service import job_service
 

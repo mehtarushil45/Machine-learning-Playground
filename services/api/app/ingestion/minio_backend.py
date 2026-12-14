@@ -36,7 +36,7 @@ import io
 import logging
 import tempfile
 import os
-from typing import Iterable
+from typing import Any, Iterable
 
 from app.config import settings
 from app.core.security import validate_safe_id
@@ -360,7 +360,7 @@ class MinIOStorageBackend:
         except Exception:
             boto_cfg = None
 
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "endpoint_url": self._endpoint_url,
             "aws_access_key_id": self._access_key,
             "aws_secret_access_key": self._secret_key,

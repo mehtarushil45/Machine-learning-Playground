@@ -49,21 +49,30 @@ export function useSafeExamBrowser(
   const [isFullscreen, setIsFullscreen] = useState(false);
   const violationsRef = useRef(0);
   const activeRef = useRef(active);
+  const lastViolationAtRef = useRef(0);
+  const onViolationRef = useRef(onViolation);
+  const onMaxViolationsRef = useRef(onMaxViolations);
   const cleanupCallbacks = useRef<Array<() => void>>([]);
 
-  // Keep ref in sync
+  // Keep refs in sync without tearing down active exam listeners
   useEffect(() => { activeRef.current = active; }, [active]);
+  useEffect(() => { onViolationRef.current = onViolation; }, [onViolation]);
+  useEffect(() => { onMaxViolationsRef.current = onMaxViolations; }, [onMaxViolations]);
 
-  // Violation counter
+  // Debounced violation counter (prevents fullscreenchange + blur + visibilitychange from burning 3 strikes at once)
   const recordViolation = useCallback(() => {
     if (!activeRef.current) return;
+    const now = Date.now();
+    if (now - lastViolationAtRef.current < 750) return;
+    lastViolationAtRef.current = now;
+
     violationsRef.current += 1;
     setViolations(violationsRef.current);
-    onViolation(violationsRef.current);
+    onViolationRef.current(violationsRef.current);
     if (violationsRef.current >= MAX_VIOLATIONS) {
-      onMaxViolations();
+      onMaxViolationsRef.current();
     }
-  }, [onViolation, onMaxViolations]);
+  }, []);
 
   // Fullscreen helpers
   const acquireFullscreen = useCallback(async () => {
@@ -79,7 +88,9 @@ export function useSafeExamBrowser(
     cleanupCallbacks.current.forEach((fn) => fn());
     cleanupCallbacks.current = [];
     violationsRef.current = 0;
+    lastViolationAtRef.current = 0;
     setViolations(0);
+    setIsFullscreen(false);
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
@@ -91,12 +102,10 @@ export function useSafeExamBrowser(
 
     const fns: Array<() => void> = [];
 
-    // Fullscreen change listener — re-enter fullscreen if student presses ESC
+    // Fullscreen change listener — record violation on exit (re-entering requires an explicit user gesture)
     const handleFSChange = () => {
       setIsFullscreen(!!document.fullscreenElement);
       if (!document.fullscreenElement && activeRef.current) {
-        // Attempt to re-acquire fullscreen immediately after ESC
-        document.documentElement.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
         recordViolation();
       }
     };
@@ -162,8 +171,7 @@ export function useSafeExamBrowser(
       fns.forEach((fn) => fn());
       cleanupCallbacks.current = [];
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active]);
+  }, [active, recordViolation]);
 
   return { violations, isFullscreen, acquireFullscreen, release };
 }

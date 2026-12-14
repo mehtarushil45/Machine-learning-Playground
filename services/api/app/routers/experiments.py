@@ -28,7 +28,7 @@ Design decisions:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
@@ -42,23 +42,13 @@ from app.ml.experiment_tracker import (
     delete_experiment,
     filter_experiments,
     get_experiment,
-    list_by_algorithm,
-    list_by_dataset,
-    list_by_problem,
     list_experiments,
-    list_recent,
     search_experiments,
     sort_experiments,
 )
 from app.ml.leaderboard import generate_leaderboard
 from app.ml.model_registry import (
-    archive_model,
     get_model_by_id,
-    list_archived_models,
-    list_models,
-    promote_model,
-    restore_model,
-    demote_model,
 )
 
 from app.core.security import extract_role_value, validate_safe_id

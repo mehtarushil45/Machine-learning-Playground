@@ -31,20 +31,40 @@ export const SafeExamViolationOverlay: React.FC<SafeExamViolationOverlayProps> =
 }) => {
   const [events, setEvents] = useState<ViolationEvent[]>([]);
   const prevViolations = React.useRef(0);
+  const nextIdRef = React.useRef(1);
+  const timersRef = React.useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  useEffect(() => {
+    return () => {
+      timersRef.current.forEach((t) => clearTimeout(t));
+      timersRef.current = [];
+    };
+  }, []);
 
   // When violations increases, push a new event
   useEffect(() => {
+    if (violations === 0) {
+      prevViolations.current = 0;
+      const micro = Promise.resolve().then(() => setEvents([]));
+      return () => {
+        void micro;
+      };
+    }
     if (violations > prevViolations.current) {
-      const id = Date.now();
+      const id = nextIdRef.current++;
       const critical = violations >= MAX_VIOLATIONS;
-      setEvents((prev) => [...prev, { id, count: violations, critical }]);
       prevViolations.current = violations;
+      Promise.resolve().then(() => {
+        setEvents((prev) => [...prev, { id, count: violations, critical }]);
+      });
 
       if (!critical) {
         // Auto-dismiss after 4s
-        setTimeout(() => {
+        const timer = setTimeout(() => {
           setEvents((prev) => prev.filter((e) => e.id !== id));
+          timersRef.current = timersRef.current.filter((t) => t !== timer);
         }, 4000);
+        timersRef.current.push(timer);
       }
     }
   }, [violations]);

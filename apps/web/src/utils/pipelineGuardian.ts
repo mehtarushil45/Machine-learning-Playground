@@ -116,7 +116,7 @@ export function analyzePipelineImpact(
     const currName = ALGORITHM_NAMES[current.algorithm] || current.algorithm;
 
     let cause = `Switched model family from ${baseName} to ${currName}.`;
-    let expectedEffect = '';
+    let expectedEffect: string;
     let severity: 'positive' | 'warning' | 'info' = 'info';
 
     if (current.algorithm === 'logistic_regression' && baseline.algorithm.includes('random_forest')) {
@@ -165,9 +165,9 @@ export function analyzePipelineImpact(
     const baselineTrainRatio = 100 - baselineTestRatio;
     const currentTrainRatio = 100 - currentTestRatio;
 
-    let cause = `Test split adjusted from ${baselineTestRatio}% to ${currentTestRatio}% (training split: ${baselineTrainRatio}% → ${currentTrainRatio}%).`;
-    let expectedEffect = '';
-    let severity: 'positive' | 'warning' | 'info' = 'info';
+    const cause = `Test split adjusted from ${baselineTestRatio}% to ${currentTestRatio}% (training split: ${baselineTrainRatio}% → ${currentTrainRatio}%).`;
+    let expectedEffect: string;
+    let severity: 'positive' | 'warning' | 'info';
 
     if (currentTestRatio > baselineTestRatio) {
       expectedEffect = `Model trains on ${currentTrainRatio}% of the data instead of ${baselineTrainRatio}%; evaluation is computed on a larger ${currentTestRatio}% unseen test set. Provides tighter confidence bounds on test metrics, but reduces total training sample volume.`;
@@ -201,7 +201,7 @@ export function analyzePipelineImpact(
     const currScalerName = SCALER_NAMES[currScaler] || currScaler;
 
     let cause = `Feature scaling modified from ${baseScalerName} to ${currScalerName}.`;
-    let expectedEffect = '';
+    let expectedEffect: string;
     let severity: 'positive' | 'warning' | 'info' = 'info';
 
     if (currScaler === 'standard_scaler') {
@@ -240,7 +240,7 @@ export function analyzePipelineImpact(
   // 4. Imputation Strategy Comparison
   if (current.imputer && baseline.imputer && current.imputer !== baseline.imputer) {
     let cause = `Missing value imputation strategy switched from '${baseline.imputer}' to '${current.imputer}'.`;
-    let expectedEffect = '';
+    let expectedEffect: string;
     let severity: 'positive' | 'warning' | 'info' = 'info';
 
     if (current.imputer === 'median') {

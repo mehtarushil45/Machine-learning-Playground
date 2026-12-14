@@ -30,11 +30,13 @@ from __future__ import annotations
 import logging
 import math
 import os
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 import pandas as pd
+
+from app.core.column_utils import is_identifier_column_name
 
 logger = logging.getLogger("apex_ml.drift_monitoring_service")
 
@@ -51,10 +53,7 @@ EPSILON = SMOOTHING_CONSTANT
 
 def is_identifier_column(col_name: str, sample_values: Optional[List[Any]] = None) -> bool:
     """Identify if a column is an ID or unique key that must not be scored for drift."""
-    clean = col_name.strip().lower()
-    if clean in ("id", "uuid", "guid", "row_id", "record_id", "customer_id", "user_id", "client_id", "cust_id"):
-        return True
-    if clean.endswith(("_id", "_uuid", "_guid", "id")) and len(clean) > 2:
+    if is_identifier_column_name(col_name):
         return True
     if sample_values and len(sample_values) >= 20:
         unique_count = len(set(sample_values))
@@ -146,7 +145,7 @@ def extract_baseline_distribution(
 
         if is_numeric:
             try:
-                numeric_vals = series.astype(float).values
+                numeric_vals = np.asarray(series.astype(float).to_numpy(), dtype=float)
                 valid_vals = numeric_vals[np.isfinite(numeric_vals)]
                 if len(valid_vals) < 5:
                     continue
@@ -319,7 +318,7 @@ def calculate_ks_test(
 
     try:
         from scipy import stats  # type: ignore
-        res = stats.ks_2samp(b_arr, c_arr)
+        res = cast(Any, stats.ks_2samp(b_arr, c_arr))
         return round(float(res.statistic), 4), round(float(res.pvalue), 4)
     except Exception:
         all_vals = np.sort(np.unique(np.concatenate([b_arr, c_arr])))

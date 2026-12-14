@@ -1,6 +1,5 @@
 """Focused unit tests for recommendation.py problem-type detection and response shape."""
 
-import pytest
 
 from app.schemas.dataset import (
     ColumnProfile,

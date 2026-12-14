@@ -1,5 +1,7 @@
 """Password hashing and verification via passlib + bcrypt with timing attack mitigation and password policy."""
 
+import re
+
 from passlib.context import CryptContext
 
 _pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
@@ -48,8 +50,6 @@ def needs_rehash(hashed_password: str) -> bool:
     """Check if password hash uses outdated algorithm or work factor parameters (B3)."""
     return _pwd_context.needs_update(hashed_password)
 
-
-import re
 
 # Common trivial password patterns (e.g. password12345!, welcome123!, etc.)
 _COMMON_PREFIX_RE = re.compile(

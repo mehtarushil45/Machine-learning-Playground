@@ -65,7 +65,7 @@ def _detect_artifacts(sandbox: str) -> List[str]:
     """Detect ML model artifacts in the sandbox directory."""
     artifact_exts = {".joblib", ".pkl", ".pickle", ".h5", ".pt", ".onnx", ".safetensors", ".cbm"}
     found = []
-    for root, _, files in os.walk(sandbox):
+    for _root, _, files in os.walk(sandbox):
         for fname in files:
             if Path(fname).suffix.lower() in artifact_exts:
                 found.append(fname)
@@ -97,6 +97,7 @@ def _register_sandbox_model(sandbox: str, artifacts: List[str], exec_id: str, da
                 feat_cols: List[str] = []
                 cat_cols: List[str] = []
                 num_cols: List[str] = []
+                pipe: Any = None
                 try:
                     import joblib
                     pipe = joblib.load(art_src)
@@ -120,13 +121,21 @@ def _register_sandbox_model(sandbox: str, artifacts: List[str], exec_id: str, da
                 except Exception:
                     pass
 
+                algo_lower = algo_name.lower()
+                if "regressor" in algo_lower or "regression" in algo_lower:
+                    prob_type = "regression"
+                elif "classifier" in algo_lower:
+                    prob_type = "classification"
+                else:
+                    prob_type = "classification" if (pipe is not None and hasattr(pipe, "classes_")) else "regression"
+
                 model_meta = {
                     "model_id": model_id,
                     "job_id": f"exec-{exec_id[:8]}",
                     "algorithm": algo_name,
                     "model_path": dest_model_path,
                     "dataset_id": dataset_id or "dataset.csv",
-                    "problem_type": "classification" if "classifier" in algo_name.lower() or "forest" in algo_name.lower() else "regression",
+                    "problem_type": prob_type,
                     "feature_columns": feat_cols,
                     "categorical_columns": cat_cols,
                     "numeric_columns": num_cols,
@@ -146,15 +155,21 @@ def _register_sandbox_model(sandbox: str, artifacts: List[str], exec_id: str, da
                 try:
                     r = _get_redis_client()
                     if r:
-                        import base64
-                        raw_meta = json.dumps(model_meta)
-                        r.set(f"mlpg:registry:model:{model_id}", raw_meta, ex=2592000)
-                        r.set(f"mlpg:registry:model:exec-{exec_id[:8]}", raw_meta, ex=2592000)
-                        if os.path.exists(dest_model_path):
-                            with open(dest_model_path, "rb") as bf:
-                                b64_bytes = base64.b64encode(bf.read()).decode("ascii")
-                                r.set(f"mlpg:model:binary:{model_id}", b64_bytes, ex=604800)
-                                r.set(f"mlpg:model:binary:exec-{exec_id[:8]}", b64_bytes, ex=604800)
+                        try:
+                            import base64
+                            raw_meta = json.dumps(model_meta)
+                            r.set(f"mlpg:registry:model:{model_id}", raw_meta, ex=2592000)
+                            r.set(f"mlpg:registry:model:exec-{exec_id[:8]}", raw_meta, ex=2592000)
+                            if os.path.exists(dest_model_path):
+                                with open(dest_model_path, "rb") as bf:
+                                    b64_bytes = base64.b64encode(bf.read()).decode("ascii")
+                                    r.set(f"mlpg:model:binary:{model_id}", b64_bytes, ex=604800)
+                                    r.set(f"mlpg:model:binary:exec-{exec_id[:8]}", b64_bytes, ex=604800)
+                        finally:
+                            try:
+                                r.close()
+                            except Exception:
+                                pass
                 except Exception as sync_exc:
                     logger.warning("Failed to sync worker model to Redis: %s", sync_exc)
 
@@ -217,130 +232,11 @@ def execute_code_sandbox(
         "data": f"[ML Playground Worker] Starting execution in Celery sandbox: {filename}",
     })
 
-    try:
-        with open(code_path, "w", encoding="utf-8") as f:
-            f.write(code)
-    except Exception as exc:
-        err_msg = f"Failed to write code to worker sandbox: {exc}"
-        _publish_event(redis_client, exec_id, {"type": "error", "error": err_msg})
-        return {
-            "exec_id": exec_id,
-            "status": "failed",
-            "exit_code": 1,
-            "error": err_msg,
-            "stdout": "",
-            "stderr": err_msg,
-            "artifacts": [],
-        }
-
-    # Stage dataset CSV into execution sandbox
-    primary_csv: Optional[str] = None
-    try:
-        from services.worker.core.dataset_loader import find_dataset_path
-
-        csv_refs = re.findall(r'[\'"]([^\'"]+\.(?:csv|parquet|pq))[\'"]', code)
-        staged_files: set[str] = set()
-
-        if dataset_id:
-            try:
-                primary_csv = find_dataset_path(dataset_id)
-                if primary_csv and os.path.isfile(primary_csv):
-                    bname = os.path.basename(primary_csv)
-                    shutil.copy2(primary_csv, _safe_sandbox_path(sandbox, bname))
-                    staged_files.add(bname)
-                    shutil.copy2(primary_csv, _safe_sandbox_path(sandbox, "dataset.csv"))
-                    staged_files.add("dataset.csv")
-            except Exception as d_exc:
-                logger.debug("Dataset path lookup failed for %s: %s", dataset_id, d_exc)
-
-        for ref in csv_refs:
-            ref_base = os.path.basename(ref)
-            if not ref_base or ref_base in staged_files:
-                continue
-            try:
-                ref_dest = _safe_sandbox_path(sandbox, ref_base)
-                if os.path.exists(ref_dest):
-                    continue
-                found_ref = find_dataset_path(ref_base)
-                if found_ref and os.path.isfile(found_ref):
-                    shutil.copy2(found_ref, ref_dest)
-                    staged_files.add(ref_base)
-                    if not primary_csv:
-                        primary_csv = found_ref
-                        shutil.copy2(found_ref, _safe_sandbox_path(sandbox, "dataset.csv"))
-                        staged_files.add("dataset.csv")
-            except Exception as ref_exc:
-                logger.debug("Could not resolve referenced dataset %s: %s", ref_base, ref_exc)
-
-        if primary_csv and os.path.isfile(primary_csv):
-            for ref in csv_refs:
-                ref_base = os.path.basename(ref)
-                if not ref_base:
-                    continue
-                dest = _safe_sandbox_path(sandbox, ref_base)
-                if not os.path.exists(dest):
-                    shutil.copy2(primary_csv, dest)
-                    staged_files.add(ref_base)
-    except Exception as stage_exc:
-        logger.warning("Error staging dataset files into Celery execution sandbox: %s", stage_exc)
-
-    # Synthesize demo dataset.csv ONLY when no real dataset was staged
-    dest_canonical = os.path.join(sandbox, "dataset.csv")
-    if not os.path.exists(dest_canonical) and primary_csv is None:
-        try:
-            import numpy as np
-            import pandas as pd
-            np.random.seed(42)
-            n_samples = 120
-            demo_df = pd.DataFrame({
-                "feature_0": np.random.randn(n_samples),
-                "feature_1": np.random.randn(n_samples) * 2 + 1,
-                "f1": np.random.randn(n_samples),
-                "f2": np.random.randn(n_samples),
-                "f3": np.random.randn(n_samples),
-                "age": np.random.randint(20, 65, size=n_samples),
-                "income": np.random.randint(30000, 120000, size=n_samples),
-                "category": np.random.choice(["A", "B", "C"], size=n_samples),
-                "target": np.random.choice([0, 1], size=n_samples),
-            })
-            code_targets = re.findall(r'(?:target_col|target)\s*=\s*[\'"]([^\'"]+)[\'"]', code)
-            for t_col in code_targets:
-                col_name = str(t_col)
-                if col_name not in demo_df.columns:
-                    demo_df[col_name] = list(np.random.choice([0, 1], size=n_samples))
-            if "loan_status" in code and "loan_status" not in demo_df.columns:
-                demo_df["loan_status"] = list(np.random.choice([0, 1], size=n_samples))
-
-            demo_df.to_csv(dest_canonical, index=False)
-            csv_refs = re.findall(r'[\'"]([^\'"]+\.csv)[\'"]', code)
-            for ref in csv_refs:
-                ref_base = os.path.basename(ref)
-                if ref_base:
-                    ref_dest = _safe_sandbox_path(sandbox, ref_base)
-                    if not os.path.exists(ref_dest):
-                        demo_df.to_csv(ref_dest, index=False)
-        except Exception as syn_exc:
-            logger.debug("Synthetic dataset generation failed: %s", syn_exc)
-
-    # Clean, isolated execution environment: strict allowlist of harmless variables only
     _ALLOWED_ENV_VARS = {
         "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "HOME", "USER",
         "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
     }
-    env = {
-        k: v for k, v in os.environ.items()
-        if k in _ALLOWED_ENV_VARS or k.upper() in _ALLOWED_ENV_VARS
-    }
-    env["PYTHONPATH"] = sandbox + os.pathsep + env.get("PYTHONPATH", "")
-    env["PYTHONUNBUFFERED"] = "1"
-    env["MLPG_SANDBOX"] = "1"
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    # Cap worker math thread pools to 2 to prevent thread exhaustion / pthread_create failures
-    env["OPENBLAS_NUM_THREADS"] = "2"
-    env["OMP_NUM_THREADS"] = "2"
-    env["MKL_NUM_THREADS"] = "2"
-    env["NUMEXPR_NUM_THREADS"] = "2"
-
+    _MEMORY_LIMIT_MB = 4096
     stdout_lines: List[str] = []
     stderr_lines: List[str] = []
     exit_code = 1
@@ -349,28 +245,131 @@ def execute_code_sandbox(
     artifacts: List[str] = []
     model_id: Optional[str] = None
     proc: Optional[subprocess.Popen] = None
-
-    preexec = None
-    if sys.platform != "win32":
-        def _preexec_sandbox():
-            os.setsid()
-            try:
-                import resource
-                # 4GB virtual address space (RLIMIT_AS) gives scikit-learn/numpy/xgboost
-                # sufficient space to map thread pools without hitting pthread_create errors
-                limit_bytes = 4096 * 1024 * 1024
-                resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
-            except Exception:
-                pass
-        preexec = _preexec_sandbox
-
-    kwargs: Dict[str, Any] = {}
-    if preexec is not None:
-        kwargs["preexec_fn"] = preexec
-
     is_truncated = False
 
     try:
+        try:
+            with open(code_path, "w", encoding="utf-8") as f:
+                f.write(code)
+        except Exception as exc:
+            error_msg = f"Failed to write code to worker sandbox: {exc}"
+            _publish_event(redis_client, exec_id, {"type": "error", "error": error_msg})
+            return {
+                "exec_id": exec_id,
+                "status": "failed",
+                "exit_code": 1,
+                "error": error_msg,
+                "stdout": "",
+                "stderr": error_msg,
+                "artifacts": [],
+            }
+
+        # Stage dataset CSV into execution sandbox
+        primary_csv: Optional[str] = None
+        try:
+            from services.worker.core.dataset_loader import find_dataset_path
+
+            csv_refs = re.findall(r'[\'"]([^\'"]+\.(?:csv|parquet|pq))[\'"]', code)
+            staged_files: set[str] = set()
+
+            if dataset_id:
+                try:
+                    primary_csv = find_dataset_path(dataset_id)
+                    if primary_csv and os.path.isfile(primary_csv):
+                        bname = os.path.basename(primary_csv)
+                        shutil.copy2(primary_csv, _safe_sandbox_path(sandbox, bname))
+                        staged_files.add(bname)
+                        shutil.copy2(primary_csv, _safe_sandbox_path(sandbox, "dataset.csv"))
+                        staged_files.add("dataset.csv")
+                except Exception as d_exc:
+                    logger.debug("Dataset path lookup failed for %s: %s", dataset_id, d_exc)
+
+            for ref in csv_refs:
+                ref_base = os.path.basename(ref)
+                if not ref_base or ref_base in staged_files:
+                    continue
+                try:
+                    ref_dest = _safe_sandbox_path(sandbox, ref_base)
+                    if os.path.exists(ref_dest):
+                        continue
+                    found_ref = find_dataset_path(ref_base)
+                    if found_ref and os.path.isfile(found_ref):
+                        shutil.copy2(found_ref, ref_dest)
+                        staged_files.add(ref_base)
+                        if not primary_csv:
+                            primary_csv = found_ref
+                            shutil.copy2(found_ref, _safe_sandbox_path(sandbox, "dataset.csv"))
+                            staged_files.add("dataset.csv")
+                except Exception as ref_exc:
+                    logger.debug("Could not resolve referenced dataset %s: %s", ref_base, ref_exc)
+
+            if primary_csv and os.path.isfile(primary_csv):
+                for ref in csv_refs:
+                    ref_base = os.path.basename(ref)
+                    if not ref_base:
+                        continue
+                    dest = _safe_sandbox_path(sandbox, ref_base)
+                    if not os.path.exists(dest):
+                        shutil.copy2(primary_csv, dest)
+                        staged_files.add(ref_base)
+        except Exception as stage_exc:
+            logger.warning("Error staging dataset files into Celery execution sandbox: %s", stage_exc)
+
+        # Stage demo dataset.csv ONLY when no dataset_id was requested
+        dest_canonical = os.path.join(sandbox, "dataset.csv")
+        if not dataset_id and not os.path.exists(dest_canonical) and primary_csv is None:
+            try:
+                import numpy as np
+                import pandas as pd
+                np.random.seed(42)
+                n_samples = 120
+                demo_df = pd.DataFrame({
+                    "feature_0": np.random.randn(n_samples),
+                    "feature_1": np.random.randn(n_samples) * 2 + 1,
+                    "f1": np.random.randn(n_samples),
+                    "f2": np.random.randn(n_samples),
+                    "f3": np.random.randn(n_samples),
+                    "age": np.random.randint(20, 65, size=n_samples),
+                    "income": np.random.randint(30000, 120000, size=n_samples),
+                    "category": np.random.choice(["A", "B", "C"], size=n_samples),
+                    "target": np.random.choice([0, 1], size=n_samples),
+                })
+                demo_df.to_csv(dest_canonical, index=False)
+            except Exception as syn_exc:
+                logger.debug("Scratchpad dataset generation failed: %s", syn_exc)
+        elif dataset_id and primary_csv is None:
+            logger.warning("Requested dataset_id '%s' could not be staged into worker sandbox.", dataset_id)
+
+        # Clean, isolated execution environment: strict allowlist of harmless variables only
+        env = {
+            k: v for k, v in os.environ.items()
+            if k in _ALLOWED_ENV_VARS or k.upper() in _ALLOWED_ENV_VARS
+        }
+        env["PYTHONPATH"] = sandbox + os.pathsep + env.get("PYTHONPATH", "")
+        env["PYTHONUNBUFFERED"] = "1"
+        env["MLPG_SANDBOX"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["OPENBLAS_NUM_THREADS"] = "2"
+        env["OMP_NUM_THREADS"] = "2"
+        env["MKL_NUM_THREADS"] = "2"
+        env["NUMEXPR_NUM_THREADS"] = "2"
+
+        preexec = None
+        if sys.platform != "win32":
+            def _preexec_sandbox():
+                os.setsid()
+                try:
+                    import resource
+                    limit_bytes = _MEMORY_LIMIT_MB * 1024 * 1024
+                    resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
+                except Exception:
+                    pass
+            preexec = _preexec_sandbox
+
+        kwargs: Dict[str, Any] = {}
+        if preexec is not None:
+            kwargs["preexec_fn"] = preexec
+
         proc = subprocess.Popen(
             [sys.executable, code_path],
             stdout=subprocess.PIPE,
@@ -424,12 +423,12 @@ def execute_code_sandbox(
         t_err.join(timeout=2.0)
         exit_code = proc.returncode
 
-        is_oom = any("MemoryError" in l or "allocate" in l.lower() for l in stderr_lines) or exit_code in (137, -9)
+        is_oom = any("MemoryError" in line or "allocate" in line.lower() for line in stderr_lines) or exit_code in (137, -9)
 
         if is_oom:
             status_str = "out_of_memory"
             exit_code = 137
-            error_msg = "Out of memory: execution exceeded 512MB limit."
+            error_msg = f"Out of memory: execution exceeded {_MEMORY_LIMIT_MB}MB limit."
             _publish_event(redis_client, exec_id, {
                 "type": "error",
                 "error": error_msg,
@@ -520,6 +519,11 @@ def execute_code_sandbox(
                     redis_client.set(f"mlpg:exec:model:{model_id}", rec_json, ex=86400)
             except Exception:
                 pass
+            finally:
+                try:
+                    redis_client.close()
+                except Exception:
+                    pass
 
         try:
             shutil.rmtree(sandbox, ignore_errors=True)

@@ -65,6 +65,18 @@ export function setInMemoryAccessToken(token: string | null): void {
   _inMemoryAccessToken = token
 }
 
+export function resolveApiBase(): string {
+  const envUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim()
+  if (envUrl) {
+    // Strip localhost:8000 in browser dev to go through Vite proxy and avoid IPv6 hangs
+    if (typeof window !== 'undefined' && envUrl.includes('localhost:8000')) {
+      return envUrl.replace(/https?:\/\/localhost:8000/i, '') || '/api/v1'
+    }
+    return envUrl.endsWith('/') ? envUrl.slice(0, -1) : envUrl
+  }
+  return '/api/v1'
+}
+
 export class ApiClient {
   private baseUrl: string
   private defaultTimeoutMs: number
@@ -73,12 +85,11 @@ export class ApiClient {
   private onAuthError?: (error: AuthExpiredError) => void
   private refreshTokenEndpoint: string
 
-  private isRefreshing = false
-  private refreshSubscribers: Array<(token: string | null) => void> = []
+  private refreshPromise: Promise<string | null> | null = null
+  private refreshGeneration = 0
 
   constructor(config: ApiClientConfig = {}) {
-    const envBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim()
-    let rawBaseUrl = config.baseUrl || envBase || '/api/v1'
+    let rawBaseUrl = config.baseUrl || resolveApiBase()
     if (typeof window !== 'undefined' && rawBaseUrl.includes('localhost:8000')) {
       rawBaseUrl = rawBaseUrl.replace(/https?:\/\/localhost:8000/i, '') || '/api/v1'
     }
@@ -148,18 +159,25 @@ export class ApiClient {
       }
     }
 
+    const requestRefreshGen = this.refreshGeneration
     const controller = new AbortController()
     let timeoutId: ReturnType<typeof setTimeout> | undefined
+    let didTimeout = false
 
     if (timeoutMs > 0) {
-      timeoutId = setTimeout(() => controller.abort(), timeoutMs)
+      timeoutId = setTimeout(() => {
+        didTimeout = true
+        controller.abort()
+      }, timeoutMs)
     }
 
+    const onUserAbort = () => controller.abort()
     if (userSignal) {
       if (userSignal.aborted) {
+        if (timeoutId) clearTimeout(timeoutId)
         controller.abort()
       } else {
-        userSignal.addEventListener('abort', () => controller.abort())
+        userSignal.addEventListener('abort', onUserAbort, { once: true })
       }
     }
 
@@ -175,7 +193,7 @@ export class ApiClient {
 
       if (response.status === 401) {
         if (!skipRefresh && !endpoint.includes(this.refreshTokenEndpoint)) {
-          return await this.handleTokenRefreshAndRetry<T>(endpoint, options)
+          return await this.handleTokenRefreshAndRetry<T>(endpoint, options, requestRefreshGen)
         }
         let detail = 'Session expired. Please log in again.'
         try {
@@ -200,7 +218,13 @@ export class ApiClient {
             errorDetail = rawDetail
           } else if (Array.isArray(rawDetail)) {
             errorDetail = rawDetail
-              .map((d: any) => (typeof d === 'string' ? d : d.msg || JSON.stringify(d)))
+              .map((d: unknown) => {
+                if (typeof d === 'string') return d
+                if (d && typeof d === 'object' && 'msg' in d && typeof (d as { msg?: unknown }).msg === 'string') {
+                  return (d as { msg: string }).msg
+                }
+                return JSON.stringify(d)
+              })
               .join('; ')
           } else if (rawDetail && typeof rawDetail === 'object') {
             errorDetail = JSON.stringify(rawDetail)
@@ -226,50 +250,79 @@ export class ApiClient {
       }
 
       if (err instanceof DOMException && err.name === 'AbortError') {
-        throw new ApiTimeoutError(timeoutMs)
+        if (didTimeout) {
+          throw new ApiTimeoutError(timeoutMs)
+        }
+        throw err
       }
 
       if (err instanceof Error) {
+        if (err.name === 'AbortError' && didTimeout) {
+          throw new ApiTimeoutError(timeoutMs)
+        }
+        if (err.name === 'AbortError') {
+          throw err
+        }
         throw new ApiError(500, err.message)
       }
 
       throw new ApiError(500, 'An unexpected network error occurred.')
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId)
+      if (userSignal) {
+        userSignal.removeEventListener('abort', onUserAbort)
+      }
     }
   }
 
   private async handleTokenRefreshAndRetry<T>(
     endpoint: string,
     options: RequestOptions,
+    requestRefreshGen: number,
   ): Promise<T> {
     // Cross-tab lock synchronization via Web Locks API (Part C4)
-    if (typeof navigator !== 'undefined' && 'locks' in navigator && (navigator as any).locks?.request) {
-      return await (navigator as any).locks.request(
+    const navWithLocks =
+      typeof navigator !== 'undefined'
+        ? (navigator as Navigator & {
+            locks?: { request: <R>(name: string, callback: () => Promise<R>) => Promise<R> }
+          })
+        : undefined
+    if (navWithLocks?.locks?.request) {
+      return await navWithLocks.locks.request(
         'ml_platform_auth_refresh_lock',
         async () => {
-          return await this.executeRefreshCycle<T>(endpoint, options)
+          return await this.executeRefreshCycle<T>(endpoint, options, requestRefreshGen)
         }
       )
     }
-    return await this.executeRefreshCycle<T>(endpoint, options)
+    return await this.executeRefreshCycle<T>(endpoint, options, requestRefreshGen)
   }
 
   private async executeRefreshCycle<T>(
     endpoint: string,
     options: RequestOptions,
+    requestRefreshGen: number,
   ): Promise<T> {
-    if (this.isRefreshing) {
-      return new Promise<T>((resolve, reject) => {
-        this.refreshSubscribers.push((newToken) => {
-          if (newToken === null) {
-            reject(new AuthExpiredError())
-          } else {
-            resolve(this.request<T>(endpoint, { ...options, skipRefresh: true }))
-          }
-        })
-      })
+    // Another request already completed a token refresh since this request started.
+    if (this.refreshGeneration !== requestRefreshGen) {
+      return await this.request<T>(endpoint, { ...options, skipRefresh: true })
     }
 
-    this.isRefreshing = true
+    if (!this.refreshPromise) {
+      this.refreshPromise = this.performTokenRefresh()
+    }
+
+    try {
+      await this.refreshPromise
+      return await this.request<T>(endpoint, { ...options, skipRefresh: true })
+    } finally {
+      this.refreshPromise = null
+    }
+  }
+
+  private async performTokenRefresh(): Promise<string | null> {
+    const refreshController = new AbortController()
+    const refreshTimer = setTimeout(() => refreshController.abort(), 15000)
 
     try {
       const refreshUrl = this.buildUrl(this.refreshTokenEndpoint)
@@ -278,6 +331,7 @@ export class ApiClient {
       const res = await fetch(refreshUrl, {
         method: 'POST',
         credentials: 'include',
+        signal: refreshController.signal,
         headers: {
           'Content-Type': 'application/json',
           'X-ML-Auth': '1',
@@ -294,11 +348,9 @@ export class ApiClient {
       if (this.setAuthToken) {
         this.setAuthToken(newToken)
       }
-
-      this.notifyRefreshSubscribers(newToken)
-      return await this.request<T>(endpoint, { ...options, skipRefresh: true })
+      this.refreshGeneration += 1
+      return newToken
     } catch (err) {
-      this.notifyRefreshSubscribers(null)
       // Part C5: Notify app to preserve unsaved drafts before prompting re-login
       try {
         if (typeof window !== 'undefined') {
@@ -316,15 +368,27 @@ export class ApiClient {
       this.onAuthError?.(authErr)
       throw authErr
     } finally {
-      this.isRefreshing = false
-      this.refreshSubscribers = []
+      clearTimeout(refreshTimer)
     }
   }
 
-  private notifyRefreshSubscribers(token: string | null): void {
-    for (const callback of this.refreshSubscribers) {
-      callback(token)
+  public getUrl(endpoint: string): string {
+    return this.buildUrl(endpoint)
+  }
+
+  public getWsUrl(endpoint: string): string {
+    const httpUrl = this.buildUrl(endpoint)
+    if (httpUrl.startsWith('https://')) {
+      return `wss://${httpUrl.slice('https://'.length)}`
     }
+    if (httpUrl.startsWith('http://')) {
+      return `ws://${httpUrl.slice('http://'.length)}`
+    }
+    if (typeof window === 'undefined') {
+      return httpUrl
+    }
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    return `${protocol}//${window.location.host}${httpUrl}`
   }
 
   private buildUrl(endpoint: string): string {

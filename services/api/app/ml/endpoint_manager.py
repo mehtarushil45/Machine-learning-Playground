@@ -62,8 +62,11 @@ import logging
 import os
 import uuid
 from datetime import datetime, timezone
-from threading import Lock
+from threading import RLock
 from typing import Any, Dict, List, Optional
+
+from app.core.atomic_io import atomic_write_json
+from app.core.security import resolve_safe_path, validate_safe_id
 
 logger = logging.getLogger("apex_ml.endpoint_manager")
 
@@ -77,9 +80,7 @@ _V6A_ROOT = os.path.abspath(
 _ENDPOINTS_DIR   = os.path.join(_V6A_ROOT, "endpoints")
 _ENDPOINTS_INDEX = os.path.join(_ENDPOINTS_DIR, "index.json")
 
-_ENDPOINT_LOCK = Lock()
-
-from app.core.security import resolve_safe_path, validate_safe_id
+_ENDPOINT_LOCK = RLock()
 
 VALID_STATUSES: frozenset = frozenset({"PENDING", "ACTIVE", "INACTIVE", "DEPRECATED"})
 VALID_PROTOCOLS: frozenset = frozenset({"HTTP", "HTTPS", "GRPC"})
@@ -95,26 +96,23 @@ def _ensure_roots() -> None:
 
 
 def _atomic_write(path: str, data: Any) -> None:
-    tmp = path + ".tmp"
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, default=str)
-        os.replace(tmp, path)
+        atomic_write_json(path, data, lock=_ENDPOINT_LOCK)
     except Exception as exc:
         logger.error("Endpoint atomic write failed for %s: %s", path, exc)
         raise
 
 
 def _read_json(path: str, default: Any = None) -> Any:
-    if not os.path.exists(path):
-        return default
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except Exception as exc:
-        logger.error("Endpoint JSON read failed for %s: %s", path, exc)
-        return default
+    with _ENDPOINT_LOCK:
+        if not os.path.exists(path):
+            return default
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception as exc:
+            logger.error("Endpoint JSON read failed for %s: %s", path, exc)
+            return default
 
 
 def _endpoint_dir(endpoint_id: str) -> str:
@@ -276,10 +274,11 @@ def get_endpoint(endpoint_id: str) -> Optional[Dict[str, Any]]:
         Full endpoint metadata dict, or None.
     """
     _ensure_roots()
-    meta_path = _metadata_path(endpoint_id)
-    if not os.path.exists(meta_path):
-        return None
-    return _read_json(meta_path)
+    with _ENDPOINT_LOCK:
+        meta_path = _metadata_path(endpoint_id)
+        if not os.path.exists(meta_path):
+            return None
+        return _read_json(meta_path)
 
 
 def get_endpoint_by_deployment(deployment_id: str) -> Optional[Dict[str, Any]]:
@@ -295,12 +294,13 @@ def get_endpoint_by_deployment(deployment_id: str) -> Optional[Dict[str, Any]]:
         Matching endpoint record dict, or None.
     """
     _ensure_roots()
-    index: Dict[str, Any] = _read_json(_ENDPOINTS_INDEX, default={})
-    for summary in index.values():
-        if summary.get("deployment_id") == deployment_id:
-            ep_id = summary.get("endpoint_id")
-            if ep_id:
-                return get_endpoint(ep_id)
+    with _ENDPOINT_LOCK:
+        index: Dict[str, Any] = _read_json(_ENDPOINTS_INDEX, default={})
+        for summary in index.values():
+            if summary.get("deployment_id") == deployment_id:
+                ep_id = summary.get("endpoint_id")
+                if ep_id:
+                    return get_endpoint(ep_id)
     return None
 
 

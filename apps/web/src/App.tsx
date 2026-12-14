@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { ThemeProvider } from './providers/ThemeProvider';
-import { AuthProvider, useAuthContext } from './providers/AuthContext';
+import { useAuthContext } from './providers/authContextStore';
 import { ProjectProvider, useProject, type LifecycleStage } from './providers/ProjectContext';
 import { Toast } from './components/ui/Toast';
 import { DatasetProfilerPage } from './features/datasets/DatasetProfilerPage';
@@ -64,6 +64,12 @@ const BB = {
   muted:         '#9E93B8',
   disabled:      '#3D3558',
 } as const;
+
+function updateUrlHashRoute(resolvedTab: PlatformTab): void {
+  if (typeof window !== 'undefined') {
+    window.location.hash = resolvedTab === 'workspace' ? '' : `#${resolvedTab}`;
+  }
+}
 
 function AppContent() {
   const project = useProject();
@@ -207,7 +213,7 @@ function AppContent() {
   }, [globalSearch, searchableItems]);
 
   const handleNavigate = (tab: PlatformTab | string, deploymentId?: string) => {
-    let resolvedTab: PlatformTab = 'workspace';
+    let resolvedTab: PlatformTab;
     if (tab === '/datasets' || tab === 'workspace') resolvedTab = 'workspace';
     else if (tab === '/studio' || tab === '/pipelines' || tab === 'code-studio') resolvedTab = 'code-studio';
     else if (tab === '/results' || tab === '/explainability' || tab === 'training-results') resolvedTab = 'training-results';
@@ -219,9 +225,7 @@ function AppContent() {
     else resolvedTab = tab as PlatformTab;
 
     setActiveTab(resolvedTab);
-    if (typeof window !== 'undefined') {
-      window.location.hash = resolvedTab === 'workspace' ? '' : `#${resolvedTab}`;
-    }
+    updateUrlHashRoute(resolvedTab);
     if (deploymentId) {
       setActiveDeploymentId(deploymentId);
     }
@@ -243,34 +247,37 @@ function AppContent() {
     { id: 'classroom',        label: 'Classroom (Lab Exam)',      icon: <GraduationCap className="w-5 h-5" /> },
   ];
 
+  const renderToastContainer = () => (
+    <div
+      style={{
+        position: 'fixed',
+        bottom: 24,
+        right: 24,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+        zIndex: 99999,
+        maxWidth: 360,
+        pointerEvents: 'none',
+      }}
+    >
+      {toasts.map((toast) => (
+        <Toast
+          key={toast.id}
+          variant={toast.type === 'error' ? 'error' : toast.type === 'success' ? 'success' : 'info'}
+          title={toast.title}
+          description={toast.description}
+          onClose={() => removeToast(toast.id)}
+        />
+      ))}
+    </div>
+  );
+
   if (activeTab === 'guide') {
     return (
       <LearningProvider projectState={learningState}>
         <UserGuidePage onNavigate={(tab) => handleNavigate(tab)} />
-        {/* Global Toast notifications container */}
-        <div
-          style={{
-            position: 'fixed',
-            bottom: 24,
-            right: 24,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-            zIndex: 99999,
-            maxWidth: 360,
-            pointerEvents: 'none',
-          }}
-        >
-          {toasts.map((toast) => (
-            <Toast
-              key={toast.id}
-              variant={toast.type === 'error' ? 'error' : toast.type === 'success' ? 'success' : 'info'}
-              title={toast.title}
-              description={toast.description}
-              onClose={() => removeToast(toast.id)}
-            />
-          ))}
-        </div>
+        {renderToastContainer()}
       </LearningProvider>
     );
   }
@@ -282,30 +289,7 @@ function AppContent() {
           onSuccess={() => handleNavigate('workspace')}
           onNavigate={(tab) => handleNavigate(tab)}
         />
-        {/* Global Toast notifications container */}
-        <div
-          style={{
-            position: 'fixed',
-            bottom: 24,
-            right: 24,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-            zIndex: 99999,
-            maxWidth: 360,
-            pointerEvents: 'none',
-          }}
-        >
-          {toasts.map((toast) => (
-            <Toast
-              key={toast.id}
-              variant={toast.type === 'error' ? 'error' : toast.type === 'success' ? 'success' : 'info'}
-              title={toast.title}
-              description={toast.description}
-              onClose={() => removeToast(toast.id)}
-            />
-          ))}
-        </div>
+        {renderToastContainer()}
       </LearningProvider>
     );
   }
@@ -944,25 +928,24 @@ function AppContent() {
           }}
         >
           {/* ── GATEKEEPER WALL ─────────────────────────────────────────────────
-               When no dataset+file is initialized (cold start, after reset, or
-               when the user navigates to any tab without a project), we render
-               the ProjectGatekeeper full-screen regardless of activeTab.
-               Once initializeProject() is called, isProjectInitialized becomes
-               true and we drop through to the studio pages below.
+               Classroom runs independently of dataset initialization, so exempt
+               the classroom tab. Other workspace/studio tabs require a project
+               when !isProjectInitialized.
           ─────────────────────────────────────────────────────────────────── */}
-          {!isProjectInitialized ? (
+          {activeTab === 'classroom' ? (
+            <div style={{ display: 'flex', flex: 1, flexDirection: 'column', minHeight: 0, overflow: 'auto', padding: '10px 16px', width: '100%' }}>
+              <ErrorBoundary key="classroom" onReset={() => handleNavigate('classroom')}>
+                <ClassroomHub
+                  onShowToast={showToast}
+                  onExamLockChange={setIsExamLocked}
+                  onNavigateToLogin={() => handleNavigate('login')}
+                />
+              </ErrorBoundary>
+            </div>
+          ) : !isProjectInitialized ? (
             <ProjectGatekeeper onNavigate={handleNavigate} />
           ) : (
             <>
-              <div style={{ display: activeTab === 'classroom' ? 'flex' : 'none', flex: 1, flexDirection: 'column', minHeight: 0, overflow: 'auto', padding: '10px 16px', width: '100%' }}>
-                <ErrorBoundary key="classroom" onReset={() => handleNavigate('classroom')}>
-                  <ClassroomHub
-                    onShowToast={showToast}
-                    onExamLockChange={setIsExamLocked}
-                  />
-                </ErrorBoundary>
-              </div>
-
               <div style={{ display: activeTab === 'workspace' ? 'flex' : 'none', flex: 1, flexDirection: 'column', minHeight: 0, overflow: 'hidden' }}>
                 <ErrorBoundary key="workspace" onReset={() => handleNavigate('workspace')}>
                   <DatasetProfilerPage
@@ -996,7 +979,7 @@ function AppContent() {
               </div>
 
               <div style={{ display: activeTab === 'deployments' ? 'flex' : 'none', flex: 1, flexDirection: 'column', minHeight: 0, overflow: 'hidden' }}>
-                <ErrorBoundary key="deployments" onReset={() => setActiveTab('workspace')}>
+                <ErrorBoundary key="deployments" onReset={() => handleNavigate('workspace')}>
                   <DeploymentsHub
                     isActive={activeTab === 'deployments'}
                     initialDeploymentId={activeDeploymentId}
@@ -1010,30 +993,7 @@ function AppContent() {
         </main>
       </div>
 
-      {/* Global Toast notifications container */}
-      <div
-        style={{
-          position: 'fixed',
-          bottom: 24,
-          right: 24,
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-          zIndex: 99999,
-          maxWidth: 360,
-          pointerEvents: 'none',
-        }}
-      >
-        {toasts.map((toast) => (
-          <Toast
-            key={toast.id}
-            variant={toast.type === 'error' ? 'error' : toast.type === 'success' ? 'success' : 'info'}
-            title={toast.title}
-            description={toast.description}
-            onClose={() => removeToast(toast.id)}
-          />
-        ))}
-      </div>
+      {renderToastContainer()}
     </div>
   </LearningProvider>
   );
@@ -1042,11 +1002,9 @@ function AppContent() {
 export function App() {
   return (
     <ThemeProvider>
-      <AuthProvider>
-        <ProjectProvider>
-          <AppContent />
-        </ProjectProvider>
-      </AuthProvider>
+      <ProjectProvider>
+        <AppContent />
+      </ProjectProvider>
     </ThemeProvider>
   );
 }

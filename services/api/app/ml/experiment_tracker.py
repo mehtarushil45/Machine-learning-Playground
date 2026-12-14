@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import uuid
 
+from app.core.atomic_io import atomic_write_json
 from app.core.security import resolve_safe_path, validate_safe_id
 
 logger = logging.getLogger("apex_ml.experiment_tracker")
@@ -61,12 +62,8 @@ def _experiment_dir(experiment_id: str) -> str:
 
 
 def _write_json_atomic(path: str, data: Dict[str, Any]) -> None:
-    """Write JSON atomically via tmp file + rename."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, default=str)
-    os.replace(tmp_path, path)
+    """Write JSON atomically via unique tmp file + rename."""
+    atomic_write_json(path, data)
 
 
 def _read_json(path: str) -> Optional[Dict[str, Any]]:

@@ -19,7 +19,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.ml.algorithm_factory import ALGORITHM_REGISTRY
 from app.ml.recommendation_cache import compute_recommendation_cache_key
 from app.models.dataset import Dataset
 from app.models.recommendation import RecommendationJob, RecommendationJobStatus

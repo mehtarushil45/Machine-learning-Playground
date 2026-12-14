@@ -1,6 +1,7 @@
 import React from 'react';
 import { DiffEditor } from '@monaco-editor/react';
 import { Check, X, SplitSquareVertical } from 'lucide-react';
+import { isTestEnvironment } from '../../utils/envUtils';
 
 interface RegenerateDiffModalProps {
   isOpen: boolean;
@@ -11,11 +12,7 @@ interface RegenerateDiffModalProps {
   onReject: () => void;
 }
 
-const isTestEnv =
-  typeof window !== 'undefined' &&
-  (Boolean((window as any).VITEST) ||
-    Boolean((window as any).__vitest_worker__) ||
-    process.env.NODE_ENV === 'test');
+const isTestEnv = isTestEnvironment();
 
 export const RegenerateDiffModal: React.FC<RegenerateDiffModalProps> = ({
   isOpen,

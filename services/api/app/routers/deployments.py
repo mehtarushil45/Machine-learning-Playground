@@ -19,6 +19,7 @@ import uuid as _uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Request, status
+from pydantic import BaseModel, Field
 
 from app.core.security import (
     extract_role_value,
@@ -28,8 +29,32 @@ from app.core.security import (
 )
 from app.dependencies import CurrentUser, DBSession
 import app.services.deployment_service as dep_svc
-from app.ml.deployment_manager import generate_integration_snippets
+from app.ml.deployment_manager import (
+    archive_v6a,
+    create_v6a_deployment,
+    deploy_v6a,
+    generate_integration_snippets,
+    get_v6a_deployment_record,
+    get_v6a_endpoint,
+    get_v6a_state_history,
+    list_active_v6a_deployments,
+    list_v6a_deployment_records,
+    rollback_v6a,
+    scale_v6a,
+    update_v6a_deployment,
+    validate_v6a_deployment,
+)
+from app.ml.deployment_state_machine import get_valid_transitions
+from app.ml.deployment_strategies import STRATEGY_NAMES, get_strategy_schema
+from app.ml.endpoint_manager import (
+    deprecate_endpoint,
+    get_endpoint,
+    list_endpoints,
+    register_endpoint,
+    update_endpoint_status as update_ep_status,
+)
 from app.ml.inference_engine import load_model, predict
+from app.ml.monitoring import monitoring_manager
 from app.schemas.deployment import (
     DeploymentCreate,
     DeploymentPredictRequest,
@@ -101,7 +126,6 @@ async def v6a_list_deployments(
     offset: int = 0,
 ) -> Dict[str, Any]:
     """List V6A deployment summaries with optional filters."""
-    from app.ml.deployment_manager import list_v6a_deployment_records
     all_records = list_v6a_deployment_records(
         status=deployment_state,
         strategy=deployment_strategy,
@@ -182,7 +206,7 @@ async def predict_deployment_endpoint(
 
     # Fire-and-forget counter increment (best-effort; never blocks the response)
     import asyncio
-    asyncio.create_task(dep_svc.increment_request_counter(deployment_id, db=db))
+    asyncio.create_task(dep_svc.increment_request_counter(deployment_id))
 
     return DeploymentPredictResponse(
         prediction=pred_res.get("prediction"),
@@ -260,39 +284,6 @@ async def update_deployment_status_endpoint(
 # Governance state gate (hard requirement):
 #   Only CANDIDATE, STAGING, or PRODUCTION models may be deployed.
 # ===========================================================================
-
-from typing import Any, Dict, List, Optional  # already imported above but re-stated for clarity
-
-from pydantic import BaseModel, Field
-
-from app.ml.deployment_manager import (
-    create_v6a_deployment,
-    validate_v6a_deployment,
-    deploy_v6a,
-    scale_v6a,
-    update_v6a_deployment,
-    rollback_v6a,
-    archive_v6a,
-    get_v6a_deployment_record,
-    list_v6a_deployment_records,
-    list_active_v6a_deployments,
-    get_v6a_state_history,
-    get_v6a_endpoint,
-)
-from app.ml.deployment_state_machine import (
-    get_valid_transitions,
-)
-from app.ml.deployment_strategies import (
-    get_strategy_schema,
-    STRATEGY_NAMES,
-)
-from app.ml.endpoint_manager import (
-    register_endpoint,
-    update_endpoint_status as update_ep_status,
-    get_endpoint,
-    list_endpoints,
-    deprecate_endpoint,
-)
 
 _v6a_router_logger = logging.getLogger("apex_ml.router.deployments.v6a")
 
@@ -919,8 +910,6 @@ async def v6a_get_deployment_endpoint(deployment_id: str, current_user: CurrentU
 # This preserves the deployment-centric URL hierarchy established in V6A.
 # A standalone /monitoring router may be introduced in V6C once V6B is canonical.
 # ============================================================================
-
-from app.ml.monitoring import monitoring_manager
 
 
 # ---------------------------------------------------------------------------

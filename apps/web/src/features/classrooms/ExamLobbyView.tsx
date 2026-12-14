@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Clock, Shield, ArrowRight, Play, AlertCircle, RefreshCw } from 'lucide-react';
 import { ClassroomService, type ExamLobbyResponse } from '../../services/api';
+import { extractErrorMessage } from '../../utils/errorUtils';
 
 interface ExamLobbyViewProps {
   classroomId: string;
@@ -19,27 +20,40 @@ export const ExamLobbyView: React.FC<ExamLobbyViewProps> = ({
   const [isEntering, setIsEntering] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const fetchLobby = async () => {
+  const lobbyEnteredRef = useRef(false);
+
+  const fetchLobby = useCallback(async () => {
     try {
       const data = await ClassroomService.getExamLobby(classroomId);
       setLobbyData(data);
       setCountdown(data.countdown_seconds);
-      if (data.can_enter_workspace && !lobbyData?.can_enter_workspace) {
+      if (data.can_enter_workspace && !lobbyEnteredRef.current) {
+        lobbyEnteredRef.current = true;
         onShowToast?.('Exam Open', 'The exam workspace is now available.', 'success');
+      } else if (!data.can_enter_workspace) {
+        lobbyEnteredRef.current = false;
       }
       setErrorMsg(null);
-    } catch (err: any) {
-      setErrorMsg(err.message || 'Unable to check exam lobby status.');
+    } catch (err: unknown) {
+      setErrorMsg(extractErrorMessage(err, 'Unable to check exam lobby status.'));
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [classroomId, onShowToast]);
 
   useEffect(() => {
-    fetchLobby();
-    const interval = setInterval(fetchLobby, 5000); // Polling every 5s
-    return () => clearInterval(interval);
-  }, [classroomId]);
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) void fetchLobby();
+    });
+    const interval = setInterval(() => {
+      void fetchLobby();
+    }, 5000); // Polling every 5s
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [fetchLobby]);
 
   // Local second-by-second countdown decrement
   useEffect(() => {
@@ -47,14 +61,14 @@ export const ExamLobbyView: React.FC<ExamLobbyViewProps> = ({
     const timer = setInterval(() => {
       setCountdown((prev) => {
         if (prev <= 1) {
-          fetchLobby();
+          void fetchLobby();
           return 0;
         }
         return prev - 1;
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [countdown]);
+  }, [countdown, fetchLobby]);
 
   const formatCountdown = (secs: number) => {
     const h = Math.floor(secs / 3600);
@@ -68,8 +82,8 @@ export const ExamLobbyView: React.FC<ExamLobbyViewProps> = ({
     try {
       await ClassroomService.enterExamWorkspace(classroomId);
       onEnterWorkspace();
-    } catch (err: any) {
-      setErrorMsg(err.message || 'Cannot enter workspace at this time.');
+    } catch (err: unknown) {
+      setErrorMsg(extractErrorMessage(err, 'Cannot enter workspace at this time.'));
     } finally {
       setIsEntering(false);
     }

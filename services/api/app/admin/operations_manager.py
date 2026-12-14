@@ -7,7 +7,6 @@ Retry/cancel signals are written atomically to isolated admin storage.
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 from uuid import uuid4

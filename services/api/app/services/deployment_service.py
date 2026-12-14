@@ -12,14 +12,15 @@ from __future__ import annotations
 import secrets
 import uuid
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, Optional
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import hash_api_key, mask_api_key
+from app.database import AsyncSessionLocal
 from app.models.deployment import Deployment, DeploymentStatus
 from app.schemas.deployment import DeploymentCreate, DeploymentResponse
 
@@ -102,7 +103,7 @@ async def get_deployment(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Deployment '{deployment_id}' not found.",
-        )
+        ) from None
 
     result = await db.execute(select(Deployment).where(Deployment.id == dep_uuid))
     dep = result.scalar_one_or_none()
@@ -147,13 +148,23 @@ async def update_status(
 async def increment_request_counter(
     deployment_id: str,
     *,
-    db: AsyncSession,
+    db: Optional[AsyncSession] = None,
 ) -> None:
     """Atomically increment the total_requests counter after a successful inference."""
     try:
-        dep = await get_deployment(deployment_id, db=db)
-        dep.total_requests = (dep.total_requests or 0) + 1
-        await db.commit()
+        dep_uuid = uuid.UUID(str(deployment_id))
+        stmt = (
+            update(Deployment)
+            .where(Deployment.id == dep_uuid)
+            .values(total_requests=func.coalesce(Deployment.total_requests, 0) + 1)
+        )
+        if db is not None:
+            await db.execute(stmt)
+            await db.commit()
+        else:
+            async with AsyncSessionLocal() as session:
+                await session.execute(stmt)
+                await session.commit()
     except Exception as exc:  # pragma: no cover
         logger.warning("Failed to increment request counter for %s: %s", deployment_id, exc)
 

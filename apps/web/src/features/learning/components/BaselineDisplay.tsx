@@ -1,6 +1,6 @@
 import { AlertCircle, BarChart2 } from 'lucide-react'
 import { calculateMajorityBaseline, calculateWilsonInterval } from '../rules/registry'
-import { useLearning } from '../context/LearningContext'
+import { useLearning } from '../context/learningContextStore'
 
 interface BaselineDisplayProps {
   taskType?: 'classification' | 'regression'

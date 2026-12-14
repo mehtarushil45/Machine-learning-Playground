@@ -241,7 +241,7 @@ class Settings(BaseSettings):
         if not raw:
             raise ValueError(
                 "SECRET_KEY must not be empty. "
-                f"Generate one with:  python -c \"import secrets; print(secrets.token_hex(64))\""
+                "Generate one with:  python -c \"import secrets; print(secrets.token_hex(64))\""
             )
 
         # 2 — Minimum length

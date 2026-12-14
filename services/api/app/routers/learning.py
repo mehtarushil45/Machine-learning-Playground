@@ -15,18 +15,13 @@ import os
 import shutil
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import extract_role_value, resolve_safe_path, validate_safe_id
 from app.dependencies import _ADMIN_ROLES, CurrentUser
 from app.services.learning_rules import (
-    compute_baseline_metric,
-    compute_wilson_interval,
     detect_preprocessing_leakage_ast,
 )
 

@@ -4,27 +4,22 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import os
-import tempfile
 from unittest.mock import AsyncMock, MagicMock, patch
 import uuid
 
-import numpy as np
 import pandas as pd
 import pytest
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlalchemy.schema import CreateIndex
 
 from app.models.recommendation import RecommendationJob, RecommendationJobStatus
 from app.schemas.recommendation import (
-    RecommendationCandidateItem,
-    RecommendationJobCreateRequest,
     RecommendationJobResponse,
     RecommendationJobStatusEnum,
 )
 from services.worker.core.dataset_loader import load_dataset_dataframe
 from services.worker.tasks.recommendation_task import (
     _execute_recommendation_job_async,
-    execute_recommendation_benchmark_job,
 )
 
 
