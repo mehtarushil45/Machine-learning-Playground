@@ -82,8 +82,10 @@ def training_data_path():
         float(3 * a - 0.5 * b + n)
         for a, b, n in zip(frame["feature_a"], frame["feature_b"], noise_list)
     ]
-    uploads_dir = Path(__file__).resolve().parents[1] / "uploads"
-    uploads_dir.mkdir(exist_ok=True)
+    from app.config import settings
+
+    uploads_dir = Path(settings.upload_dir)
+    uploads_dir.mkdir(parents=True, exist_ok=True)
     path = uploads_dir / f"test-training-options-{uuid.uuid4().hex}.csv"
     frame.to_csv(path, index=False)
     try:

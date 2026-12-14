@@ -47,7 +47,6 @@
   --font-mono:    'JetBrains Mono', 'Fira Code', monospace;
 
   /* Legacy aliases — keep for backward compat with Tailwind theme consumers */
-  --font-display-legacy: var(--font-ui);
   --font-sans: var(--font-ui);
 }
 
@@ -76,13 +75,7 @@
 }
 
 /* ── Base canvas — subtle dot pattern replaces cyan grid ──── */
-.bb-canvas {
-  background-color: var(--bb-base);
-  background-image: radial-gradient(rgba(107,92,166,0.07) 1px, transparent 1px);
-  background-size: 32px 32px;
-}
-
-/* Keep legacy class name working (used in App.tsx body div) */
+.bb-canvas,
 .neural-grid-bg {
   background-color: var(--bb-base);
   background-image: radial-gradient(rgba(107,92,166,0.07) 1px, transparent 1px);

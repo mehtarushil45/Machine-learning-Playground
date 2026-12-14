@@ -22,6 +22,8 @@ from app.services.code_execution_service import start_execution, get_execution
 from app.schemas.local_deployment import LocalDeploymentCreate, LocalPredictRequest
 from app.services.local_deployment_service import create_local_deployment, predict_local
 
+pytestmark = pytest.mark.requires_db
+
 
 @pytest.fixture(autouse=True)
 def dispose_db_engine():

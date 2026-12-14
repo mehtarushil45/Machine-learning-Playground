@@ -75,9 +75,8 @@ describe('isDateColumn — edge cases', () => {
     expect(isDateColumn(['cat', 'dog', 'bird'])).toBe(false)
   })
 
-  it('returns false when dates have leading/trailing whitespace that would mismatch after trim', () => {
-    // After trim the date is valid, so this should return TRUE
-    // (the implementation calls v.trim())
+  it('returns true when dates have leading/trailing whitespace that trims cleanly', () => {
+    // After trim the date is valid, so this returns true
     expect(isDateColumn(['  2024-01-15  ', '  2024-06-30  '])).toBe(true)
   })
 

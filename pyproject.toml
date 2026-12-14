@@ -19,6 +19,9 @@ include = ["app*", "services*", "core*", "tasks*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["services/api", "."]
+markers = [
+    "requires_db: marks tests that require a live PostgreSQL database instance",
+]
 
 [tool.pyright]
 include = ["services"]

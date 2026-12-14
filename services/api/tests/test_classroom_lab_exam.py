@@ -36,6 +36,8 @@ from app.schemas.classroom import (
     LabSubmitRequest,
 )
 
+pytestmark = pytest.mark.requires_db
+
 
 @pytest.fixture(autouse=True)
 def dispose_db():
@@ -61,7 +63,9 @@ async def test_university_lab_exam_singleton_lifecycle():
     )
 
     # 1. Verify Lab Exams Listing for uploaded dataset
-    uploads_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "uploads"))
+    from app.config import settings
+
+    uploads_dir = os.path.abspath(settings.upload_dir)
     os.makedirs(uploads_dir, exist_ok=True)
     test_csv = os.path.join(uploads_dir, "test_churn_exam.csv")
     df_test = pd.DataFrame({

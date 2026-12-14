@@ -25,6 +25,7 @@ export function Toast({
   return (
     <div
       role="alert"
+      data-variant={variant}
       className={cn(
         // Base: rounded asymmetric corners, 3px left colored border
         'pointer-events-auto flex items-start gap-3 p-4 text-[#F5F1EC] shadow-2xl backdrop-blur-xl transition-all duration-200 animate-in slide-in-from-bottom-5',

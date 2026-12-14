@@ -24,14 +24,12 @@ from app.services.learning_rules import (
     detect_preprocessing_leakage_ast,
 )
 
-client = TestClient(app)
-
 def print_section(title):
     print("\n" + "=" * 70)
     print(f" {title}")
     print("=" * 70)
 
-def test_part_a_inventory():
+def verify_part_a_inventory():
     print_section("PART A: VERIFICATION OF EXISTING CAPABILITIES")
     print("1. Profiler Leakage/Identifier Flags:")
     print("   - DuckDB profiler flags columns with |r| > 0.90 as leakage.")
@@ -44,7 +42,7 @@ def test_part_a_inventory():
     print("4. Metric Tooltips:")
     print("   - MetricLearningTooltip component active across KPI cards and table headers.")
 
-def test_part_b_heads_up_rules():
+def verify_part_b_heads_up_rules(client: TestClient):
     print_section("PART B: MISTAKE FEEDBACK (HEADS-UP CARDS)")
 
     # B2: Cramér's V
@@ -104,7 +102,7 @@ pipe.fit(X_train, y_train)
     print(f"[B10] Exam '{first_exam['id']}' learning_aids_enabled: {first_exam.get('learning_aids_enabled')}")
     assert "learning_aids_enabled" in first_exam
 
-def test_part_c_guided_lessons():
+def verify_part_c_guided_lessons(client: TestClient):
     print_section("PART C: GUIDED LESSON PATH & HONEST CHECKS")
     res_lessons = client.get("/api/v1/learning/lessons")
     assert res_lessons.status_code == 200
@@ -148,7 +146,7 @@ def test_part_c_guided_lessons():
     print(f"[C4] Instructor Minimal Summary: Total Active = {summary.get('total_students_active')}, Lesson-02 Count = {l2_count}")
     assert l2_count >= 1
 
-def test_part_d_pitfall_stories():
+def verify_part_d_pitfall_stories(client: TestClient):
     print_section("PART D: DATASET STORIES & PITFALL DATASETS")
     res_stories = client.get("/api/v1/learning/stories")
     assert res_stories.status_code == 200
@@ -162,7 +160,7 @@ def test_part_d_pitfall_stories():
     print(f"[D2] Load Story Dataset Result: Status {res_load.status_code}, File: {res_load.json().get('filename')}")
     assert res_load.status_code == 200
 
-def test_part_e_copilot_server_policy():
+def verify_part_e_copilot_server_policy(client: TestClient):
     print_section("PART E: COPILOT SERVER-SIDE POLICY ENFORCEMENT")
     # Explain-only mode on lab-exam-01
     res_code_req = client.post(
@@ -183,7 +181,7 @@ def test_part_e_copilot_server_policy():
     print(f"     Status: {res_exp_req.status_code}, Reply snippet: {res_exp_req.json().get('reply')[:85]}...")
     assert res_exp_req.json().get("allowed") is True
 
-def test_part_f_telemetry():
+def verify_part_f_telemetry(client: TestClient):
     print_section("PART F: MINIMAL PRIVATE PILOT SIGNALS")
     res_sig = client.post(
         "/api/v1/learning/signals",
@@ -197,11 +195,16 @@ def test_part_f_telemetry():
     print(f"[F] Pilot Signal Logging Result: Status {res_sig.status_code}, Status text: {res_sig.json().get('status')}")
     assert res_sig.status_code == 200
 
-if __name__ == "__main__":
-    test_part_a_inventory()
-    test_part_b_heads_up_rules()
-    test_part_c_guided_lessons()
-    test_part_d_pitfall_stories()
-    test_part_e_copilot_server_policy()
-    test_part_f_telemetry()
+def main():
+    with TestClient(app) as client:
+        verify_part_a_inventory()
+        verify_part_b_heads_up_rules(client)
+        verify_part_c_guided_lessons(client)
+        verify_part_d_pitfall_stories(client)
+        verify_part_e_copilot_server_policy(client)
+        verify_part_f_telemetry(client)
     print_section("ALL 6 PARTS VERIFIED WITH REAL OUTPUT!")
+
+
+if __name__ == "__main__":
+    main()

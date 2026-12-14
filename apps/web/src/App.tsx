@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from 'react';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 
 import {
@@ -21,12 +21,43 @@ import { ProjectProvider, useProject, type LifecycleStage } from './providers/Pr
 import { Toast } from './components/ui/Toast';
 import { DatasetProfilerPage } from './features/datasets/DatasetProfilerPage';
 import { ProjectGatekeeper } from './features/datasets/ProjectGatekeeper';
-import { ViewAsCodeStudio } from './features/pipelines/ViewAsCodeStudio';
-import { TrainingResultsPage } from './features/jobs/TrainingResultsPage';
-import { DeploymentsHub } from './features/deployments/DeploymentsHub';
-import { ClassroomHub } from './features/classrooms/ClassroomHub';
-import { LoginPage } from './features/auth';
-import { UserGuidePage } from './features/guide/UserGuidePage';
+const ViewAsCodeStudio = lazy(() =>
+  import('./features/pipelines/ViewAsCodeStudio').then((m) => ({ default: m.ViewAsCodeStudio })),
+);
+const TrainingResultsPage = lazy(() =>
+  import('./features/jobs/TrainingResultsPage').then((m) => ({ default: m.TrainingResultsPage })),
+);
+const DeploymentsHub = lazy(() =>
+  import('./features/deployments/DeploymentsHub').then((m) => ({ default: m.DeploymentsHub })),
+);
+const ClassroomHub = lazy(() =>
+  import('./features/classrooms/ClassroomHub').then((m) => ({ default: m.ClassroomHub })),
+);
+const LoginPage = lazy(() =>
+  import('./features/auth').then((m) => ({ default: m.LoginPage })),
+);
+const UserGuidePage = lazy(() =>
+  import('./features/guide/UserGuidePage').then((m) => ({ default: m.UserGuidePage })),
+);
+
+function RouteLoadingFallback() {
+  return (
+    <div
+      style={{
+        display: 'flex',
+        flex: 1,
+        alignItems: 'center',
+        justifyContent: 'center',
+        minHeight: 200,
+        color: '#9E93B8',
+        fontSize: 12,
+        fontFamily: 'var(--font-mono)',
+      }}
+    >
+      Loading workspace view...
+    </div>
+  );
+}
 import {
   LearningProvider,
   LearningModeToggle,
@@ -276,7 +307,9 @@ function AppContent() {
   if (activeTab === 'guide') {
     return (
       <LearningProvider projectState={learningState}>
-        <UserGuidePage onNavigate={(tab) => handleNavigate(tab)} />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <UserGuidePage onNavigate={(tab) => handleNavigate(tab)} />
+        </Suspense>
         {renderToastContainer()}
       </LearningProvider>
     );
@@ -285,10 +318,12 @@ function AppContent() {
   if (activeTab === 'login') {
     return (
       <LearningProvider projectState={learningState}>
-        <LoginPage
-          onSuccess={() => handleNavigate('workspace')}
-          onNavigate={(tab) => handleNavigate(tab)}
-        />
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <LoginPage
+            onSuccess={() => handleNavigate('workspace')}
+            onNavigate={(tab) => handleNavigate(tab)}
+          />
+        </Suspense>
         {renderToastContainer()}
       </LearningProvider>
     );
@@ -935,17 +970,19 @@ function AppContent() {
           {activeTab === 'classroom' ? (
             <div style={{ display: 'flex', flex: 1, flexDirection: 'column', minHeight: 0, overflow: 'auto', padding: '10px 16px', width: '100%' }}>
               <ErrorBoundary key="classroom" onReset={() => handleNavigate('classroom')}>
-                <ClassroomHub
-                  onShowToast={showToast}
-                  onExamLockChange={setIsExamLocked}
-                  onNavigateToLogin={() => handleNavigate('login')}
-                />
+                <Suspense fallback={<RouteLoadingFallback />}>
+                  <ClassroomHub
+                    onShowToast={showToast}
+                    onExamLockChange={setIsExamLocked}
+                    onNavigateToLogin={() => handleNavigate('login')}
+                  />
+                </Suspense>
               </ErrorBoundary>
             </div>
           ) : !isProjectInitialized ? (
             <ProjectGatekeeper onNavigate={handleNavigate} />
           ) : (
-            <>
+            <Suspense fallback={<RouteLoadingFallback />}>
               <div style={{ display: activeTab === 'workspace' ? 'flex' : 'none', flex: 1, flexDirection: 'column', minHeight: 0, overflow: 'hidden' }}>
                 <ErrorBoundary key="workspace" onReset={() => handleNavigate('workspace')}>
                   <DatasetProfilerPage
@@ -988,7 +1025,7 @@ function AppContent() {
                   />
                 </ErrorBoundary>
               </div>
-            </>
+            </Suspense>
           )}
         </main>
       </div>

@@ -1,4 +1,4 @@
-﻿"""add local_deployments table
+"""add local_deployments table
 
 Revision ID: i1a2b3c4d5e9
 Revises: h1a2b3c4d5e8

@@ -40,7 +40,7 @@ export function Badge({
   }
 
   const sizes = {
-    sm: 'px-2 py-0.5 text-[9px] gap-1 letter-spacing-wider',
+    sm: 'px-2 py-0.5 text-[9px] gap-1 tracking-wider',
     md: 'px-2.5 py-0.5 text-[10px] gap-1.5',
   }
 

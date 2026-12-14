@@ -213,9 +213,9 @@ def test_get_algorithm_linear_regression_no_seed_required():
 @pytest.fixture
 def regression_csv_dataset(tmp_path):
     """Create a continuous float-target CSV for regression job tests."""
-    uploads_dir = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "uploads")
-    )
+    from app.config import settings
+
+    uploads_dir = os.path.abspath(settings.upload_dir or str(tmp_path))
     os.makedirs(uploads_dir, exist_ok=True)
     dataset_id = f"test-regression-{uuid.uuid4().hex[:8]}"
     file_path = os.path.join(uploads_dir, f"{dataset_id}.csv")

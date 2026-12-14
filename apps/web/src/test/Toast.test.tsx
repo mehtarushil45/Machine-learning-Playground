@@ -11,36 +11,48 @@ import { Toast } from '../components/ui/Toast'
 import { TOAST_VARIANT_CONFIGS } from '../components/ui/toastConfig'
 
 describe('Toast component — variant rendering', () => {
-  it('renders a success toast with the correct title and green icon class', () => {
+  it('renders a success toast with the correct title and variant styling', () => {
     render(<Toast variant="success" title="Job Complete" description="Training finished." />)
-    expect(screen.getByRole('alert')).toBeInTheDocument()
+    const alert = screen.getByRole('alert')
+    expect(alert).toBeInTheDocument()
+    expect(alert).toHaveAttribute('data-variant', 'success')
     expect(screen.getByText('Job Complete')).toBeInTheDocument()
     expect(screen.getByText('Training finished.')).toBeInTheDocument()
-    // Icon container carries the variant-specific colour class
-    const iconWrapper = screen.getByRole('alert').querySelector('.text-\\[\\#C9A24B\\]')
+    const iconWrapper = Array.from(alert.querySelectorAll('div')).find((el) =>
+      el.classList.contains(TOAST_VARIANT_CONFIGS.success.iconColor),
+    )
     expect(iconWrapper).toBeTruthy()
   })
 
-  it('renders an error toast with red icon class and AlertOctagon', () => {
+  it('renders an error toast with error variant attribute and icon styling', () => {
     render(<Toast variant="error" title="Upload Failed" description="Invalid file type." />)
     const alert = screen.getByRole('alert')
     expect(alert).toBeInTheDocument()
+    expect(alert).toHaveAttribute('data-variant', 'error')
     expect(screen.getByText('Upload Failed')).toBeInTheDocument()
-    const iconWrapper = alert.querySelector('.text-\\[\\#B23A4E\\]')
+    const iconWrapper = Array.from(alert.querySelectorAll('div')).find((el) =>
+      el.classList.contains(TOAST_VARIANT_CONFIGS.error.iconColor),
+    )
     expect(iconWrapper).toBeTruthy()
   })
 
-  it('renders an info toast with blueberry icon class', () => {
+  it('renders an info toast with info variant attribute and icon styling', () => {
     render(<Toast variant="info" title="Processing" />)
     const alert = screen.getByRole('alert')
-    const iconWrapper = alert.querySelector('.text-\\[\\#6C5CA6\\]')
+    expect(alert).toHaveAttribute('data-variant', 'info')
+    const iconWrapper = Array.from(alert.querySelectorAll('div')).find((el) =>
+      el.classList.contains(TOAST_VARIANT_CONFIGS.info.iconColor),
+    )
     expect(iconWrapper).toBeTruthy()
   })
 
-  it('renders a warning toast with amber icon class', () => {
+  it('renders a warning toast with warning variant attribute and icon styling', () => {
     render(<Toast variant="warning" title="Low Disk Space" />)
     const alert = screen.getByRole('alert')
-    const iconWrapper = alert.querySelector('.text-amber-400')
+    expect(alert).toHaveAttribute('data-variant', 'warning')
+    const iconWrapper = Array.from(alert.querySelectorAll('div')).find((el) =>
+      el.classList.contains(TOAST_VARIANT_CONFIGS.warning.iconColor),
+    )
     expect(iconWrapper).toBeTruthy()
   })
 

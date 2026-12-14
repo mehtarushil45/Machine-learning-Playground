@@ -19,6 +19,8 @@ from app.models.local_deployment import LocalDeployment, LocalDeploymentStatus
 import app.services.local_deployment_service as svc
 from app.schemas.local_deployment import LocalPredictRequest
 
+pytestmark = pytest.mark.requires_db
+
 
 @pytest.fixture(autouse=True)
 def dispose_db_engine():

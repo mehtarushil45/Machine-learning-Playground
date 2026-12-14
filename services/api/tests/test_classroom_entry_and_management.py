@@ -128,6 +128,7 @@ def test_formula_injection_neutralization():
         assert _neutralize_cell(inp) == inp
 
 
+@pytest.mark.requires_db
 @pytest.mark.asyncio
 async def test_classroom_full_lifecycle_and_security():
     """Test full flow: creation, joining, details, lobby, exam start, roster pagination, and isolation."""
@@ -463,6 +464,7 @@ async def test_classroom_full_lifecycle_and_security():
         assert "removed" in str(exc_info.value)
 
 
+@pytest.mark.requires_db
 @pytest.mark.asyncio
 async def test_seeded_200_rows_roster_pagination():
     """Verify 200+ seeded students paginate correctly with server-side pagination and filters."""

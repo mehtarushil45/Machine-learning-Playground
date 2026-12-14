@@ -15,7 +15,7 @@ export default defineConfig({
     },
   },
   build: {
-    chunkSizeWarningLimit: 2000,
+    chunkSizeWarningLimit: 500,
     rollupOptions: {
       output: {
         manualChunks(id: string) {
@@ -27,6 +27,21 @@ export default defineConfig({
           }
           if (id.includes('node_modules/recharts')) {
             return 'vendor-charts';
+          }
+          if (id.includes('node_modules/framer-motion')) {
+            return 'vendor-motion';
+          }
+          if (id.includes('node_modules/@tanstack/react-query')) {
+            return 'vendor-query';
+          }
+          if (id.includes('node_modules/papaparse')) {
+            return 'vendor-papaparse';
+          }
+          if (
+            id.includes('node_modules/@monaco-editor/react') ||
+            id.includes('node_modules/monaco-editor')
+          ) {
+            return 'vendor-monaco';
           }
         },
       },

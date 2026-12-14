@@ -14,9 +14,9 @@ from app.services.job_service import job_service
 @pytest.fixture
 def sample_csv_dataset(tmp_path):
     """Create a sample CSV dataset on disk for testing."""
-    uploads_dir = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "uploads")
-    )
+    from app.config import settings
+
+    uploads_dir = os.path.abspath(settings.upload_dir or str(tmp_path))
     os.makedirs(uploads_dir, exist_ok=True)
     dataset_id = f"test-contract-{uuid.uuid4().hex[:8]}"
     file_path = os.path.join(uploads_dir, f"{dataset_id}.csv")

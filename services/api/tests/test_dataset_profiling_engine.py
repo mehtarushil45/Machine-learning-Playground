@@ -254,53 +254,54 @@ async def test_dataset_upload_auto_versioning_and_collision_guard(mock_dataset_u
     app.dependency_overrides[get_db] = lambda: mock_db
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # Upload 1: Creates v1
-        resp1 = await client.post(
-            "/api/v1/datasets/upload",
-            files={"file": ("customer_churn.csv", b"id,age,churn\n1,30,0\n2,40,1\n", "text/csv")},
-        )
-        assert resp1.status_code == 201
-        data1 = resp1.json()
-        assert data1["version"] == "v1"
-        assert data1["content_hash"] is not None
-        v1_hash = data1["content_hash"]
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # Upload 1: Creates v1
+            resp1 = await client.post(
+                "/api/v1/datasets/upload",
+                files={"file": ("customer_churn.csv", b"id,age,churn\n1,30,0\n2,40,1\n", "text/csv")},
+            )
+            assert resp1.status_code == 201
+            data1 = resp1.json()
+            assert data1["version"] == "v1"
+            assert data1["content_hash"] is not None
+            v1_hash = data1["content_hash"]
 
-        # Setup mock DB with existing v1
-        existing_v1 = Dataset(
-            id=uuid.UUID(data1["dataset_id"]),
-            name="customer_churn.csv",
-            original_filename="customer_churn.csv",
-            version="v1",
-            content_hash=v1_hash,
-            organisation_id=mock_dataset_user.organisation_id,
-            user_id=mock_dataset_user.id,
-            status=DatasetStatus.ready,
-        )
-        mock_db.execute = AsyncMock(
-            return_value=MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[existing_v1]))))
-        )
+            # Setup mock DB with existing v1
+            existing_v1 = Dataset(
+                id=uuid.UUID(data1["dataset_id"]),
+                name="customer_churn.csv",
+                original_filename="customer_churn.csv",
+                version="v1",
+                content_hash=v1_hash,
+                organisation_id=mock_dataset_user.organisation_id,
+                user_id=mock_dataset_user.id,
+                status=DatasetStatus.ready,
+            )
+            mock_db.execute = AsyncMock(
+                return_value=MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[existing_v1]))))
+            )
 
-        # Upload 2: Upload different content without version -> auto-increments to v2
-        resp2 = await client.post(
-            "/api/v1/datasets/upload",
-            files={"file": ("customer_churn.csv", b"id,age,income,churn\n1,30,50000,0\n2,40,60000,1\n", "text/csv")},
-        )
-        assert resp2.status_code == 201
-        data2 = resp2.json()
-        assert data2["version"] == "v2"
-        assert data2["content_hash"] != v1_hash
+            # Upload 2: Upload different content without version -> auto-increments to v2
+            resp2 = await client.post(
+                "/api/v1/datasets/upload",
+                files={"file": ("customer_churn.csv", b"id,age,income,churn\n1,30,50000,0\n2,40,60000,1\n", "text/csv")},
+            )
+            assert resp2.status_code == 201
+            data2 = resp2.json()
+            assert data2["version"] == "v2"
+            assert data2["content_hash"] != v1_hash
 
-        # Upload 3: Attempt to overwrite immutable v1 with modified content -> 409 Conflict
-        resp3 = await client.post(
-            "/api/v1/datasets/upload",
-            files={"file": ("customer_churn.csv", b"id,age,modified\n1,30,100\n", "text/csv")},
-            data={"version": "v1"},
-        )
-        assert resp3.status_code == 409
-        assert "immutable" in resp3.json()["detail"].lower()
-
-    app.dependency_overrides.clear()
+            # Upload 3: Attempt to overwrite immutable v1 with modified content -> 409 Conflict
+            resp3 = await client.post(
+                "/api/v1/datasets/upload",
+                files={"file": ("customer_churn.csv", b"id,age,modified\n1,30,100\n", "text/csv")},
+                data={"version": "v1"},
+            )
+            assert resp3.status_code == 409
+            assert "immutable" in resp3.json()["detail"].lower()
+    finally:
+        app.dependency_overrides.clear()
 
 
 @pytest.mark.asyncio
@@ -336,27 +337,28 @@ async def test_dataset_delete_audit_lineage_protection(mock_dataset_user):
     app.dependency_overrides[get_db] = lambda: mock_db
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        del_resp1 = await client.delete(f"/api/v1/datasets/{ds_id}")
-        assert del_resp1.status_code == 409
-        assert "audit lineage" in del_resp1.json()["detail"]
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            del_resp1 = await client.delete(f"/api/v1/datasets/{ds_id}")
+            assert del_resp1.status_code == 409
+            assert "audit lineage" in del_resp1.json()["detail"]
 
-        # Case 2: Job count == 0 (no dependent jobs -> deletion allowed)
-        mock_db.execute = AsyncMock(
-            side_effect=[
-                MagicMock(scalar_one_or_none=MagicMock(return_value=locked_dataset)),
-                MagicMock(scalar_one_or_none=MagicMock(return_value=0)),
-            ]
-        )
-        mock_db.delete = AsyncMock()
-        mock_db.commit = AsyncMock()
+            # Case 2: Job count == 0 (no dependent jobs -> deletion allowed)
+            mock_db.execute = AsyncMock(
+                side_effect=[
+                    MagicMock(scalar_one_or_none=MagicMock(return_value=locked_dataset)),
+                    MagicMock(scalar_one_or_none=MagicMock(return_value=0)),
+                ]
+            )
+            mock_db.delete = AsyncMock()
+            mock_db.commit = AsyncMock()
 
-        del_resp2 = await client.delete(f"/api/v1/datasets/{ds_id}")
-        assert del_resp2.status_code == 200
-        assert del_resp2.json()["deleted"] is True
-        assert del_resp2.json()["dataset_id"] == str(ds_id)
-
-    app.dependency_overrides.clear()
+            del_resp2 = await client.delete(f"/api/v1/datasets/{ds_id}")
+            assert del_resp2.status_code == 200
+            assert del_resp2.json()["deleted"] is True
+            assert del_resp2.json()["dataset_id"] == str(ds_id)
+    finally:
+        app.dependency_overrides.clear()
 
 
 @pytest.mark.asyncio
@@ -384,41 +386,42 @@ async def test_dataset_preview_with_nans_and_sanitization(mock_dataset_user):
     )
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # 1. Upload CSV
-        up_resp = await client.post(
-            "/api/v1/datasets/upload",
-            files={"file": ("preview_nan_sample.csv", csv_with_nans, "text/csv")},
-        )
-        assert up_resp.status_code == 201
-        ds_id = up_resp.json()["dataset_id"]
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Upload CSV
+            up_resp = await client.post(
+                "/api/v1/datasets/upload",
+                files={"file": ("preview_nan_sample.csv", csv_with_nans, "text/csv")},
+            )
+            assert up_resp.status_code == 201
+            ds_id = up_resp.json()["dataset_id"]
 
-        # 2. Call preview endpoint
-        prev_resp = await client.get(f"/api/v1/datasets/{ds_id}/preview?limit=50")
-        assert prev_resp.status_code == 200
+            # 2. Call preview endpoint
+            prev_resp = await client.get(f"/api/v1/datasets/{ds_id}/preview?limit=50")
+            assert prev_resp.status_code == 200
 
-        # Assert no raw NaN or Infinity in serialized response text
-        raw_text = prev_resp.text
-        assert "NaN" not in raw_text, "Found raw NaN in preview JSON response"
-        assert "Infinity" not in raw_text, "Found raw Infinity in preview JSON response"
+            # Assert no raw NaN or Infinity in serialized response text
+            raw_text = prev_resp.text
+            assert "NaN" not in raw_text, "Found raw NaN in preview JSON response"
+            assert "Infinity" not in raw_text, "Found raw Infinity in preview JSON response"
 
-        # Verify JSON parsed properly into python objects
-        body = prev_resp.json()
-        assert "rows" in body
-        assert "columns" in body
-        assert len(body["rows"]) == 4
-        assert body["columns"] == ["id", "feature_num", "feature_cat", "all_nan", "target"]
+            # Verify JSON parsed properly into python objects
+            body = prev_resp.json()
+            assert "rows" in body
+            assert "columns" in body
+            assert len(body["rows"]) == 4
+            assert body["columns"] == ["id", "feature_num", "feature_cat", "all_nan", "target"]
 
-        # Row 2 feature_num was NaN, should now be None (serialized as JSON null)
-        row_2 = body["rows"][1]
-        assert row_2["feature_num"] is None
-        assert row_2["feature_cat"] == "beta"
-        assert row_2["all_nan"] is None
+            # Row 2 feature_num was NaN, should now be None (serialized as JSON null)
+            row_2 = body["rows"][1]
+            assert row_2["feature_num"] is None
+            assert row_2["feature_cat"] == "beta"
+            assert row_2["all_nan"] is None
 
-        # Row 3 target was missing, should be None
-        row_3 = body["rows"][2]
-        assert row_3["target"] is None
-        assert row_3["feature_num"] == 30.2
-
-    app.dependency_overrides.clear()
+            # Row 3 target was missing, should be None
+            row_3 = body["rows"][2]
+            assert row_3["target"] is None
+            assert row_3["feature_num"] == 30.2
+    finally:
+        app.dependency_overrides.clear()
 

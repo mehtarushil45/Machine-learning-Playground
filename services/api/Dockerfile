@@ -32,7 +32,7 @@ EXPOSE 8000
 
 # ── Health check (curl is installed above) ───────────────────────────────────
 HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=3 \
-    CMD curl -f http://localhost:8000/health || exit 1
+    CMD curl -f http://localhost:8000/health/ready || exit 1
 
 ENTRYPOINT ["/app/services/api/docker-entrypoint.sh"]
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
