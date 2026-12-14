@@ -276,7 +276,7 @@ def _resolve_dataset_filepath(
     if not target or "\x00" in target:
         return None
 
-    uploads_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads"))
+    uploads_dir = os.path.abspath(settings.upload_dir)
     uploads_root = Path(uploads_dir).resolve()
     allowed_exts = (".csv", ".parquet", ".pq")
 
@@ -530,7 +530,7 @@ def build_exam_from_assignment(asgn: Assignment, rubric_dict: Optional[Dict[str,
 
 def _get_hidden_test_cases(exam_id: str, dataset_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """Return hidden benchmark test cases dynamically generated from the actual dataset (D1)."""
-    hidden_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads", "hidden_benchmarks"))
+    hidden_dir = os.path.abspath(os.path.join(settings.upload_dir, "hidden_benchmarks"))
     os.makedirs(hidden_dir, exist_ok=True)
     target_ds = dataset_id or CURATED_LAB_EXAMS.get(exam_id, {}).get("dataset_id") or ""
     if not target_ds:
@@ -746,7 +746,7 @@ async def list_lab_exams(
         tailor_exam_for_dataset(f"exam-{dataset_id}", dataset_id)
     elif not CURATED_LAB_EXAMS:
         # Auto-discover most recent uploaded dataset if CURATED_LAB_EXAMS is empty
-        uploads_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads"))
+        uploads_dir = os.path.abspath(settings.upload_dir)
         if os.path.isdir(uploads_dir):
             candidate_files = []
             for f in os.listdir(uploads_dir):
