@@ -12,7 +12,7 @@ import type {
   TrainingOptions,
 } from '../types/job'
 import { CANONICAL_TRAINING_OPTIONS } from '../types/job'
-import { apiClient, AuthExpiredError } from './apiClient'
+import { apiClient, AuthExpiredError, resolveApiBase } from './apiClient'
 export { AuthExpiredError }
 
 export async function fetchTrainingOptions(signal?: AbortSignal): Promise<TrainingOptions> {
@@ -152,11 +152,7 @@ export function subscribeToJobProgressSSE(
   callbacks: JobProgressSSECallbacks,
   maxReconnectAttempts = 5
 ): () => void {
-  const rawBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim() || '/api/v1'
-  const baseUrl = typeof window !== 'undefined' && rawBase.includes('localhost:8000')
-    ? rawBase.replace(/https?:\/\/localhost:8000/i, '') || '/api/v1'
-    : rawBase
-  const url = `${baseUrl}/jobs/${jobId}/stream`
+  const url = `${resolveApiBase()}/jobs/${jobId}/stream`
 
   let eventSource: EventSource | null = null
   let reconnectAttempts = 0

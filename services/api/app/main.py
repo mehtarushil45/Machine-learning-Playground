@@ -84,21 +84,32 @@ app = FastAPI(
 #
 # Configure allowed origins via environment variable for production deployments:
 #   ALLOWED_ORIGINS=https://app.yourdomain.com,https://staging.yourdomain.com
+# (Also accepts CORS_ORIGINS for consistency with auth CSRF checks.)
 #
-# Multiple origins are separated by commas. Localhost origins are always included
-# as fallback defaults when ALLOWED_ORIGINS is not set (local development only).
+# Multiple origins are separated by commas. Localhost origins are used as
+# fallback defaults when neither ALLOWED_ORIGINS nor CORS_ORIGINS is set.
 _default_origins = [
     "http://localhost:5173",    # Vite dev server
     "http://127.0.0.1:5173",   # Vite dev server (loopback alias)
     "http://localhost:4173",    # Vite preview
     "http://localhost:3000",    # CRA / alternate dev port
 ]
-_env_origins_raw = _os.environ.get("ALLOWED_ORIGINS", "").strip()
-_allowed_origins: list[str] = (
-    [o.strip() for o in _env_origins_raw.split(",") if o.strip()]
-    if _env_origins_raw
-    else _default_origins
+_env_origins_combined = ",".join(
+    part
+    for part in (
+        _os.environ.get("ALLOWED_ORIGINS", "").strip(),
+        _os.environ.get("CORS_ORIGINS", "").strip(),
+    )
+    if part
 )
+_parsed_origins: list[str] = list(
+    dict.fromkeys(
+        o.strip().rstrip("/")
+        for o in _env_origins_combined.split(",")
+        if o.strip() and o.strip() != "*"
+    )
+)
+_allowed_origins: list[str] = _parsed_origins if _parsed_origins else _default_origins
 
 configure_structlog()
 setup_celery_request_id_signals()

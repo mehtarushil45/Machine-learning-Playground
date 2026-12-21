@@ -17,6 +17,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -99,10 +100,20 @@ router = APIRouter(prefix="/auth", tags=["Auth"])
 
 def _cookie_kwargs() -> dict:
     """Return shared Set-Cookie attributes from settings."""
+    samesite = (settings.cookie_samesite or "lax").strip().lower()
+    if samesite not in ("lax", "strict", "none"):
+        samesite = "lax"
+    secure = settings.cookie_secure
+    if samesite == "none" and not secure:
+        # Browsers reject SameSite=None cookies without Secure; enforce Secure in cross-site setups.
+        logger.warning(
+            "COOKIE_SAMESITE=none requires COOKIE_SECURE=true; enforcing secure=True on auth cookie."
+        )
+        secure = True
     return {
         "httponly": True,
-        "secure": settings.cookie_secure,
-        "samesite": settings.cookie_samesite,
+        "secure": secure,
+        "samesite": samesite,
         "domain": settings.cookie_domain,
     }
 
@@ -145,7 +156,7 @@ def _clear_auth_cookies(response: Response) -> None:
 
 
 def _allowed_csrf_origins() -> set[str]:
-    """Build exact set of trusted origins from config, CORS env, and local dev defaults."""
+    """Build exact set of trusted origins from ALLOWED_ORIGINS, CORS_ORIGINS, config, and dev defaults."""
     origins: set[str] = {
         "http://localhost:5173",
         "http://127.0.0.1:5173",
@@ -154,8 +165,15 @@ def _allowed_csrf_origins() -> set[str]:
         "http://localhost:4173",
         "http://127.0.0.1:4173",
     }
-    raw_extra = os.environ.get("CORS_ORIGINS", "")
-    candidates = [c.strip() for c in raw_extra.split(",") if c.strip()]
+    raw_extra = ",".join(
+        part
+        for part in (
+            os.environ.get("ALLOWED_ORIGINS", ""),
+            os.environ.get("CORS_ORIGINS", ""),
+        )
+        if part.strip()
+    )
+    candidates = [c.strip() for c in raw_extra.split(",") if c.strip() and c.strip() != "*"]
     if settings.oauth_redirect_base_url:
         candidates.append(settings.oauth_redirect_base_url.strip())
     for item in candidates:
@@ -885,10 +903,14 @@ async def oauth_authorize(
     if prov_lower == "microsoft" and not (settings.microsoft_client_id and settings.microsoft_client_secret.get_secret_value()):
         raise HTTPException(status_code=503, detail="Microsoft OAuth is not configured on this server.")
 
-    # Cryptographic state & PKCE code_verifier
+    # Cryptographic state & RFC 7636 PKCE code_verifier / S256 code_challenge
     state = secrets.token_urlsafe(32)
     code_verifier = secrets.token_urlsafe(64)
-    code_challenge = hashlib.sha256(code_verifier.encode()).hexdigest()
+    code_challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
 
     # Store state in Redis (10 minutes TTL)
     try:
@@ -898,7 +920,7 @@ async def oauth_authorize(
             "verifier": code_verifier,
             "created_at": time.time(),
         }
-        await redis.set(f"oauth_state:{state}", str(state_data), ex=600)
+        await redis.set(f"oauth_state:{state}", json.dumps(state_data), ex=600)
     except Exception as exc:
         logger.error("Failed to store OAuth state in Redis: %s", exc)
 

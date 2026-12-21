@@ -370,7 +370,12 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
           // Register Flow
           const regRes = await fetch(`${resolveApiBase()}/auth/register`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-ML-Auth': '1',
+              'X-Requested-With': 'XMLHttpRequest',
+            },
             body: JSON.stringify({
               email: trimmedEmail,
               password: password,
@@ -481,9 +486,13 @@ export function LoginPage({ onSuccess, onNavigate, defaultMode = 'login' }: Logi
             setIsSubmitting(true);
             setErrorMessage(null);
             try {
-              const userInfo = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+              const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
                 headers: { Authorization: `Bearer ${tokenResponse.access_token}` },
-              }).then((r) => r.json());
+              });
+              if (!userInfoRes.ok) {
+                throw new Error(`Google profile lookup failed (${userInfoRes.status}). Please try again.`);
+              }
+              const userInfo = await userInfoRes.json().catch(() => null);
 
               if (!userInfo?.email) {
                 throw new Error('Google did not return a verified email address.');

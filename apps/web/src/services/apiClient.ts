@@ -65,21 +65,30 @@ export function setInMemoryAccessToken(token: string | null): void {
   _inMemoryAccessToken = token
 }
 
+function isLoopbackHost(): boolean {
+  if (typeof window === 'undefined' || !window.location?.hostname) return false
+  const host = window.location.hostname.toLowerCase()
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+}
+
+function normalizeApiBase(rawUrl: string): string {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return '/api/v1'
+  // Strip localhost:8000 ONLY on local loopback hosts so Vite dev/preview proxy handles cookies and avoids IPv6 hangs.
+  if (isLoopbackHost() && /https?:\/\/(?:localhost|127\.0\.0\.1):8000/i.test(trimmed)) {
+    return trimmed.replace(/https?:\/\/(?:localhost|127\.0\.0\.1):8000/i, '') || '/api/v1'
+  }
+  const normalized = trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed
+  // If caller set a bare origin (e.g. https://api.example.com), append the FastAPI /api/v1 prefix
+  if (/^https?:\/\/[^/]+$/i.test(normalized)) {
+    return `${normalized}/api/v1`
+  }
+  return normalized
+}
+
 export function resolveApiBase(): string {
   const envUrl = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim()
-  if (envUrl) {
-    // Strip localhost:8000 in browser dev to go through Vite proxy and avoid IPv6 hangs
-    if (typeof window !== 'undefined' && envUrl.includes('localhost:8000')) {
-      return envUrl.replace(/https?:\/\/localhost:8000/i, '') || '/api/v1'
-    }
-    const normalized = envUrl.endsWith('/') ? envUrl.slice(0, -1) : envUrl
-    // If caller set a bare origin (e.g. https://api.example.com), append the FastAPI /api/v1 prefix
-    if (/^https?:\/\/[^/]+$/i.test(normalized)) {
-      return `${normalized}/api/v1`
-    }
-    return normalized
-  }
-  return '/api/v1'
+  return envUrl ? normalizeApiBase(envUrl) : '/api/v1'
 }
 
 export async function extractAuthResponseError(res: Response, fallbackPrefix: string): Promise<string> {
@@ -113,12 +122,7 @@ export class ApiClient {
   private refreshGeneration = 0
 
   constructor(config: ApiClientConfig = {}) {
-    let rawBaseUrl = config.baseUrl || resolveApiBase()
-    if (typeof window !== 'undefined' && rawBaseUrl.includes('localhost:8000')) {
-      rawBaseUrl = rawBaseUrl.replace(/https?:\/\/localhost:8000/i, '') || '/api/v1'
-    }
-
-    this.baseUrl = rawBaseUrl.endsWith('/') ? rawBaseUrl.slice(0, -1) : rawBaseUrl
+    this.baseUrl = config.baseUrl ? normalizeApiBase(config.baseUrl) : resolveApiBase()
     this.defaultTimeoutMs = config.timeoutMs ?? 60000
     this.getAuthToken =
       config.getAuthToken ||

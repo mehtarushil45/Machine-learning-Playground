@@ -121,3 +121,85 @@ def test_security_summary_counts_only_last_24h_failed_logins():
 
     summary = security_manager.get_security_summary()
     assert summary.failed_logins_24h == 1
+
+
+def test_auth_csrf_origins_merge_allowed_and_cors_env_and_exclude_wildcard(monkeypatch: pytest.MonkeyPatch):
+    """_allowed_csrf_origins must honor both ALLOWED_ORIGINS and CORS_ORIGINS while dropping '*'."""
+    from app.routers import auth
+
+    monkeypatch.setenv("ALLOWED_ORIGINS", "https://app.example.com/,*")
+    monkeypatch.setenv("CORS_ORIGINS", "https://preview.example.com,https://app.example.com")
+    origins = auth._allowed_csrf_origins()
+    assert "https://app.example.com" in origins
+    assert "https://preview.example.com" in origins
+    assert "*" not in origins
+
+
+def test_auth_cookie_kwargs_enforces_secure_for_samesite_none(monkeypatch: pytest.MonkeyPatch):
+    """SameSite=None cookies must force secure=True and normalize casing."""
+    from app.config import settings
+    from app.routers import auth
+
+    monkeypatch.setattr(settings, "cookie_samesite", "NONE")
+    monkeypatch.setattr(settings, "cookie_secure", False)
+    kw = auth._cookie_kwargs()
+    assert kw["samesite"] == "none"
+    assert kw["secure"] is True
+
+    monkeypatch.setattr(settings, "cookie_samesite", "invalid")
+    monkeypatch.setattr(settings, "cookie_secure", False)
+    kw_fallback = auth._cookie_kwargs()
+    assert kw_fallback["samesite"] == "lax"
+    assert kw_fallback["secure"] is False
+
+
+def test_oauth_authorize_emits_rfc7636_pkce_and_json_redis_state(monkeypatch: pytest.MonkeyPatch):
+    """oauth_authorize must emit a 43-char base64url S256 code_challenge and store JSON state."""
+    import asyncio
+    import base64
+    import hashlib
+    import json
+    import urllib.parse
+
+    from pydantic import SecretStr
+    from starlette.requests import Request
+
+    from app.config import settings
+    from app.routers import auth
+
+    captured: dict[str, str | int] = {}
+
+    class _FakeRedis:
+        async def set(self, key: str, value: str, ex: int = 0) -> None:
+            captured["key"] = key
+            captured["value"] = value
+            captured["ex"] = ex
+
+    async def _fake_get_redis() -> _FakeRedis:
+        return _FakeRedis()
+
+    monkeypatch.setattr(settings, "google_client_id", "test-client-id.apps.googleusercontent.com")
+    monkeypatch.setattr(settings, "google_client_secret", SecretStr("test-secret"))
+    monkeypatch.setattr(auth, "get_redis", _fake_get_redis)
+
+    dummy_request = Request({"type": "http", "method": "GET", "path": "/api/v1/auth/oauth/google/authorize", "headers": []})
+    resp = asyncio.run(auth.oauth_authorize("google", dummy_request))
+
+    parsed = urllib.parse.urlparse(resp.authorization_url)
+    qs = urllib.parse.parse_qs(parsed.query)
+    challenge = qs["code_challenge"][0]
+    assert qs["code_challenge_method"][0] == "S256"
+    assert len(challenge) == 43
+    assert "=" not in challenge
+
+    state = qs["state"][0]
+    assert captured["key"] == f"oauth_state:{state}"
+    assert captured["ex"] == 600
+    state_payload = json.loads(str(captured["value"]))
+    assert state_payload["provider"] == "google"
+    expected_challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(state_payload["verifier"].encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    assert challenge == expected_challenge

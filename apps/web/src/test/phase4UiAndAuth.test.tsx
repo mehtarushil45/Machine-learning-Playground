@@ -1,12 +1,21 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Select } from '../components/ui/Select'
 import { Tooltip } from '../components/ui/Tooltip'
+import { LoginPage } from '../features/auth/LoginPage'
+import { AuthContext, type AuthContextValue } from '../providers/authContextStore'
 import { extractAuthResponseError, resolveApiBase } from '../services/apiClient'
 
 describe('Phase 4 UI primitives and API URL normalization', () => {
+  const originalLocation = window.location
+
   afterEach(() => {
     vi.unstubAllEnvs()
+    vi.restoreAllMocks()
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: originalLocation,
+    })
   })
 
   it('appends /api/v1 when VITE_API_BASE_URL is a bare remote origin', () => {
@@ -75,5 +84,78 @@ describe('Phase 4 UI primitives and API URL normalization', () => {
 
     fireEvent.mouseLeave(btn)
     expect(screen.queryByRole('tooltip')).toBeNull()
+  })
+
+  it('strips localhost:8000 only on loopback hosts and preserves it on remote hosts', () => {
+    vi.stubEnv('VITE_API_BASE_URL', 'http://localhost:8000/api/v1')
+
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, hostname: 'localhost' },
+    })
+    expect(resolveApiBase()).toBe('/api/v1')
+
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, hostname: 'my-app.vercel.app' },
+    })
+    expect(resolveApiBase()).toBe('http://localhost:8000/api/v1')
+  })
+
+  it('shows a clear error message when Google userinfo returns non-OK without crashing', async () => {
+    vi.stubEnv('VITE_GOOGLE_CLIENT_ID', 'test-client-id.apps.googleusercontent.com')
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.includes('googleapis.com/oauth2/v3/userinfo')) {
+        return new Response('Unauthorized', { status: 401 })
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    })
+
+    const googleMock = {
+      accounts: {
+        oauth2: {
+          initTokenClient: ({ callback }: { callback: (resp: { access_token: string }) => void }) => ({
+            requestAccessToken: () => callback({ access_token: 'fake-access-token' }),
+          }),
+        },
+      },
+    }
+    ;(window as Window & { google?: unknown }).google = googleMock
+
+    const authValue: AuthContextValue = {
+      user: null,
+      isLoading: false,
+      isAuthenticated: false,
+      login: vi.fn(),
+      loginWithOAuth: vi.fn(),
+      forgotPassword: vi.fn(),
+      resetPassword: vi.fn(),
+      resendVerification: vi.fn(),
+      logout: vi.fn(),
+      logoutAll: vi.fn(),
+      refreshUser: vi.fn(),
+    }
+
+    try {
+      render(
+        <AuthContext.Provider value={authValue}>
+          <LoginPage />
+        </AuthContext.Provider>,
+      )
+
+      const googleBtn = screen.getByRole('button', { name: /google/i })
+      fireEvent.click(googleBtn)
+
+      await waitFor(() => {
+        expect(screen.getByText(/Google profile lookup failed \(401\)/i)).toBeInTheDocument()
+      })
+      expect(authValue.loginWithOAuth).not.toHaveBeenCalled()
+    } finally {
+      delete (window as Window & { google?: unknown }).google
+    }
   })
 })

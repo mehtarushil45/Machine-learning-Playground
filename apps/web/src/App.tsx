@@ -318,12 +318,14 @@ function AppContent() {
   if (activeTab === 'login') {
     return (
       <LearningProvider projectState={learningState}>
-        <Suspense fallback={<RouteLoadingFallback />}>
-          <LoginPage
-            onSuccess={() => handleNavigate('workspace')}
-            onNavigate={(tab) => handleNavigate(tab)}
-          />
-        </Suspense>
+        <ErrorBoundary key="login" onReset={() => handleNavigate('workspace')}>
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <LoginPage
+              onSuccess={() => handleNavigate('workspace')}
+              onNavigate={(tab) => handleNavigate(tab)}
+            />
+          </Suspense>
+        </ErrorBoundary>
         {renderToastContainer()}
       </LearningProvider>
     );
