@@ -6,6 +6,7 @@
 .env
 .env.*
 !.env.example
+!infra/.env.oracle.example
 *.local
 *.pem
 *.key

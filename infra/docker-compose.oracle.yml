@@ -1,0 +1,157 @@
+# ML Playground — Production Docker Compose for Oracle Cloud Always Free ARM VM
+#
+# Usage on the Oracle VM (from repository root):
+#   cp infra/.env.oracle.example .env.oracle
+#   # Edit .env.oracle with real secrets, domain, and Vercel origin
+#   docker compose -f infra/docker-compose.oracle.yml --env-file .env.oracle up -d --build
+#
+# Security design:
+#   - Only Caddy binds public ports 80 and 443 (automatic Let's Encrypt HTTPS).
+#   - Postgres (5432), Redis (6379), MinIO (9000/9001), and API (8000) stay private on the Docker network.
+#   - All user data, DB files, and MinIO objects live in named Docker volumes outside the Git repo.
+
+services:
+
+  # ── Reverse Proxy & Automatic HTTPS ─────────────────────────────────────────
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      API_DOMAIN: ${API_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # ── PostgreSQL (private only) ───────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mlplatform
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mlplatform"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # ── Redis (private only) ────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  # ── MinIO Object Storage (private only) ─────────────────────────────────────
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:?S3_ACCESS_KEY is required}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?S3_SECRET_KEY is required}
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ── FastAPI API (private only; exposed via Caddy HTTPS) ─────────────────────
+  api:
+    build:
+      context: ..
+      dockerfile: services/api/Dockerfile
+    restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    env_file:
+      - ../.env.oracle
+    environment:
+      - PYTHONPATH=/app:/app/services/api
+      - APP_ENV=production
+      - RUN_MIGRATIONS=true
+      - STORAGE_BACKEND=minio
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/mlplatform
+      - REDIS_URL=redis://redis:6379/0
+      - S3_ENDPOINT_URL=http://minio:9000
+      - TRUSTED_PROXIES=172.16.0.0/12,10.0.0.0/8,127.0.0.1
+    volumes:
+      - uploads_data:/app/services/api/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health/ready || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ── Celery Worker (private only) ────────────────────────────────────────────
+  worker:
+    build:
+      context: ..
+      dockerfile: services/api/Dockerfile
+    command: ["celery", "-A", "services.worker.celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    restart: unless-stopped
+    working_dir: /app
+    env_file:
+      - ../.env.oracle
+    environment:
+      - PYTHONPATH=/app:/app/services/api
+      - APP_ENV=production
+      - RUN_MIGRATIONS=false
+      - STORAGE_BACKEND=minio
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/mlplatform
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - S3_ENDPOINT_URL=http://minio:9000
+    volumes:
+      - uploads_data:/app/services/api/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A services.worker.celery_app inspect ping || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  caddy_data:
+  caddy_config:
+  postgres_data:
+  redis_data:
+  minio_data:
+  uploads_data:
