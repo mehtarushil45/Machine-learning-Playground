@@ -7,8 +7,8 @@
 #
 # Security design:
 #   - Only Caddy binds public ports 80 and 443 (automatic Let's Encrypt HTTPS).
-#   - Postgres (5432), Redis (6379), MinIO (9000/9001), and API (8000) stay private on the Docker network.
-#   - All user data, DB files, and MinIO objects live in named Docker volumes outside the Git repo.
+#   - Postgres (5432), Redis (6379), and API (8000) stay private on the Docker network.
+#   - All user data, uploaded datasets, models, and DB files live in named Docker volumes outside the Git repo.
 
 services:
 
@@ -61,23 +61,6 @@ services:
       retries: 10
       start_period: 10s
 
-  # ── MinIO Object Storage (private only) ─────────────────────────────────────
-  minio:
-    image: minio/minio:latest
-    restart: unless-stopped
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: ${S3_ACCESS_KEY:?S3_ACCESS_KEY is required}
-      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?S3_SECRET_KEY is required}
-    volumes:
-      - minio_data:/data
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
-
   # ── FastAPI API (private only; exposed via Caddy HTTPS) ─────────────────────
   api:
     build:
@@ -91,10 +74,9 @@ services:
       - PYTHONPATH=/app:/app/services/api
       - APP_ENV=production
       - RUN_MIGRATIONS=true
-      - STORAGE_BACKEND=minio
+      - STORAGE_BACKEND=local
       - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/mlplatform
       - REDIS_URL=redis://redis:6379/0
-      - S3_ENDPOINT_URL=http://minio:9000
       - TRUSTED_PROXIES=172.16.0.0/12,10.0.0.0/8,127.0.0.1
     volumes:
       - uploads_data:/app/services/api/uploads
@@ -102,8 +84,6 @@ services:
       db:
         condition: service_healthy
       redis:
-        condition: service_healthy
-      minio:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:8000/health/ready || exit 1"]
@@ -126,20 +106,17 @@ services:
       - PYTHONPATH=/app:/app/services/api
       - APP_ENV=production
       - RUN_MIGRATIONS=false
-      - STORAGE_BACKEND=minio
+      - STORAGE_BACKEND=local
       - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/mlplatform
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/0
-      - S3_ENDPOINT_URL=http://minio:9000
     volumes:
       - uploads_data:/app/services/api/uploads
     depends_on:
       db:
         condition: service_healthy
       redis:
-        condition: service_healthy
-      minio:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "celery -A services.worker.celery_app inspect ping || exit 1"]
@@ -153,5 +130,4 @@ volumes:
   caddy_config:
   postgres_data:
   redis_data:
-  minio_data:
   uploads_data:
