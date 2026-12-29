@@ -16,6 +16,7 @@
     "python.autoComplete.extraPaths": [
         "./services/api",
         "."
-    ]
+    ],
+    "python.terminal.useEnvFile": true
 }
-
+
